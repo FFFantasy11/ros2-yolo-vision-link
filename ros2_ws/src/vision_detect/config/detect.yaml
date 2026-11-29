@@ -1,16 +1,54 @@
-# 主机端检测节点参数。改这里即可，不用重新编译。
+# ============================================================================
+# 主机端检测参数（vision_detect / detect_node）
 #
-# 注意：本节点依赖 ultralytics/torch，必须用 ~/venv/bin/python3 运行
-#       （scripts/host/start_detect.sh 已封装好这一点）。
+# 用法：detect_node --ros-args --params-file detect.yaml
+# 改这里即可，不用重新编译。
+#
+# 注意：本节点依赖 ultralytics/torch，必须用 venv 解释器运行，
+#       不能用系统 python3（系统 Python 里没有 torch）。
+#       scripts/host/start_detect.sh 已封装这一点，手动跑时写：
+#         ~/venv/bin/python3 install/vision_detect/lib/vision_detect/detect_node \
+#             --ros-args --params-file install/.../config/detect.yaml
+#
+# 结构：顶层键 = 节点名，ros__parameters 是固定关键字。名字不一致会导致
+#       整段参数被静默忽略、全部退回代码里的默认值。
+# ============================================================================
 vision_detect:
   ros__parameters:
-    topic: /image_raw/compressed     # Pi 端发布的话题，两端必须一致
-    model: ~/yolov8n.pt              # ultralytics 权重，启动时按 ~ 展开
+    # ---- 数据来源 ----------------------------------------------------------
+    topic: /image_raw/compressed   # 树莓派发布的话题名，两端必须完全一致
+
+    # ---- 模型 --------------------------------------------------------------
+    # ultralytics 权重路径。代码里会先 os.path.expanduser('~') 展开，
+    # 所以写 ~/yolov8n.pt 是可以的。
+    # .pt 是 PyTorch 权重，首次加载会做一次模型构建（约 1s），之后常驻内存。
+    # 想更快启动可以换成 .onnx，但 C++ 版试过走 OpenCV DNN 加载失败（见 docs/设计说明.md）。
+    model: ~/yolov8n.pt
+
+    # 推理时的输入边长。YOLO 会先把任意尺寸的图等比缩放、灰边补齐到 640×640，
+    # 再送进网络。640 是 n 系列的原生训练尺寸，改小（如 320）会更快但漏检变多。
     imgsz: 640
+
+    # 置信度阈值：低于它的候选框直接丢掉。
+    #   0.4 偏严，误检少；0.25 是 ultralytics 默认，会多出一堆 0.3 左右的框。
     conf: 0.4
-    iou: 0.7                         # 与 ultralytics 默认一致
-    classes: []                      # 空 = 全部 80 类；只检测人写 [0]
-    quality: 80                      # 推给浏览器的 JPEG 质量
-    threads: 8                       # torch 线程数，按物理核给
-    port: 8000
-    bind: 0.0.0.0
+
+    # NMS（非极大值抑制）的 IoU 阈值：两个框重叠超过 70% 就只留分数高的那个。
+    # 0.7 与 ultralytics 默认一致；调小会更容易把并排的两个人合成一个框。
+    iou: 0.7
+
+    # 类别过滤。空数组 [] = 检测全部 80 类。
+    # 只关心人时写 [0]（COCO 里 person 的编号就是 0），能省一点后处理时间。
+    # 注意这是「整数数组」参数，ROS 2 里空数组要显式写成 []，不能省略。
+    classes: []
+
+    # ---- 推流 --------------------------------------------------------------
+    quality: 80                    # 推给浏览器的 JPEG 质量。调低省带宽，但框外的画面变糊
+    port: 8000                     # HTTP + WebSocket 服务端口
+    bind: 0.0.0.0                  # 监听地址。0.0.0.0 = 同一网络内其他设备也能访问；
+                                   # 只给本机看可改 127.0.0.1
+
+    # ---- 算力 --------------------------------------------------------------
+    # torch 的推理线程数。这台主机 8 核 16 线程，按物理核给 8。
+    # 给到 16 反而会因为超线程争抢而略慢；给 4 则明显掉帧。
+    threads: 8

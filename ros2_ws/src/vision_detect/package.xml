@@ -1,24 +1,42 @@
 <?xml version="1.0"?>
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<!--
+  ==========================================================================
+  vision_detect 的包清单（ament_python 类型）
+
+  与 vision_cam 的区别：这里 build_type 是 ament_python，构建期不编译任何
+  东西，只把 Python 文件、配置、网页「复制」到 install 目录。
+  所以依赖全部是 exec_depend（运行期依赖），没有 depend/build_depend。
+  ==========================================================================
+-->
 <package format="3">
   <name>vision_detect</name>
   <version>1.0.0</version>
+
   <description>
     主机端检测节点（Python）：订阅 CompressedImage，用 ultralytics YOLOv8 推理，
     通过内置 HTTP + WebSocket 服务把原图与检测框实时推给浏览器。
     推理栈依赖 PyTorch，无法在 C++ 里等价替换（见 docs/设计说明），故本节点保留 Python。
   </description>
+
   <maintainer email="FFFantasy11@users.noreply.github.com">FFFantasy11</maintainer>
   <license>MIT</license>
 
+  <!-- Python 包的构建工具，等同于 CMake 包里的 ament_cmake -->
   <buildtool_depend>ament_python</buildtool_depend>
 
-  <exec_depend>rclpy</exec_depend>
-  <exec_depend>sensor_msgs</exec_depend>
-  <exec_depend>ament_index_python</exec_depend>
-  <exec_depend>python3-numpy</exec_depend>
-  <exec_depend>python3-opencv</exec_depend>
-  <!-- ultralytics / torch / fastapi / uvicorn 通过 venv 提供，rosdep 无对应 key -->
+  <!-- exec_depend：只在运行时需要。Python 包没有编译期，所以全用这个。
+       rosdep install 扫 src 目录时会照着这张表把系统包装上。
+       （注意：XML 注释里不能出现两个连续减号，会解析失败。） -->
+  <exec_depend>rclpy</exec_depend>               <!-- ROS 2 Python 客户端库 -->
+  <exec_depend>sensor_msgs</exec_depend>         <!-- CompressedImage 消息 -->
+  <exec_depend>ament_index_python</exec_depend>  <!-- 定位 share 目录，读 web/index.html 用 -->
+  <exec_depend>python3-numpy</exec_depend>       <!-- 数组运算。必须锁 1.x，见 requirements.txt -->
+  <exec_depend>python3-opencv</exec_depend>      <!-- cv2.imdecode / imencode -->
+
+  <!-- ultralytics / torch / fastapi / uvicorn / onnx 装在独立 venv 里，
+       rosdep 没有对应的 key，所以这里不声明（声明了反而会让 rosdep 报错）。
+       版本清单见 ros2_ws/src/vision_detect/requirements.txt -->
   <exec_depend>python3-fastapi</exec_depend>
   <exec_depend>python3-uvicorn</exec_depend>
 

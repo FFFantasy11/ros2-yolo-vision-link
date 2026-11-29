@@ -1,27 +1,48 @@
 <!DOCTYPE html>
+<!--
+  ==========================================================================
+  浏览器端：接收 WebSocket 推来的 [长度][JSON][JPEG]，把图画出来再把框画上去
+  ==========================================================================
+
+  【这个文件为什么存在】
+    后台已经把"图 + 框"算好了，但没画。画这一步放在浏览器做，好处是：
+      1. 框是矢量线，缩放窗口不糊
+      2. 服务端不用改像素，省一次编码
+      3. 以后想加"点框看详情"之类的交互，前端有坐标就能做
+
+  【一件事必须记住】
+    图和框是同一条消息里的两部分（见 JS 里 onmessage 的解析），
+    所以永远画的是同一帧 —— 不可能出现"框停在上一帧"的现象。
+
+  【数据格式】
+    byte 0~3     uint32 小端：header 有多少字节（记作 N）
+    byte 4~4+N   UTF-8 JSON：{w, h, dets:[{x1,y1,x2,y2,cls,name,conf}], fps, infer_ms, lat_ms, n}
+    byte 4+N~    JPEG 原始字节
+-->
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>YOLO 实时检测</title>
 <style>
+  /* ---- 主题变量：改颜色只改这里 ---- */
   :root {
-    --bg: #0a0e13;
-    --panel: #121a23;
-    --line: #223040;
-    --text: #e6edf3;
-    --dim: #8b9bad;
-    --ok: #3ddc84;
-    --bad: #ff5c5c;
+    --bg: #0a0e13;        /* 页面底色（近黑，看视频不刺眼） */
+    --panel: #121a23;     /* 卡片底色 */
+    --line: #223040;      /* 边框 */
+    --text: #e6edf3;      /* 主文字 */
+    --dim: #8b9bad;       /* 次要文字 */
+    --ok: #3ddc84;        /* 已连接（绿） */
+    --bad: #ff5c5c;       /* 断开（红） */
   }
-  * { box-sizing: border-box; }
+  * { box-sizing: border-box; }   /* 让 padding 算在宽高里，布局好算 */
   html, body {
     margin: 0; height: 100%;
     background: var(--bg); color: var(--text);
     font: 14px/1.5 -apple-system, "Segoe UI", "Microsoft YaHei", Roboto, sans-serif;
   }
   body {
-    display: flex; align-items: center; justify-content: center;
+    display: flex; align-items: center; justify-content: center;   /* 卡片居中 */
     padding: 20px;
   }
   .app {
@@ -29,71 +50,71 @@
     background: var(--panel);
     border: 1px solid var(--line);
     border-radius: 14px;
-    overflow: hidden;
+    overflow: hidden;   /* 让圆角裁掉内部直角 */
     box-shadow: 0 18px 50px rgba(0,0,0,.55);
   }
 
-  /* 顶部状态条 */
+  /* ---- 顶部状态条 ---- */
   .bar {
     display: flex; align-items: center; gap: 18px;
     padding: 11px 16px;
     border-bottom: 1px solid var(--line);
-    font-variant-numeric: tabular-nums;
-    flex-wrap: wrap;
+    font-variant-numeric: tabular-nums;   /* 数字等宽，数值跳动时不会左右抖 */
+    flex-wrap: wrap;                      /* 窄屏自动换行 */
   }
-  .brand { font-weight: 600; letter-spacing: .3px; margin-right: auto; }
+  .brand { font-weight: 600; letter-spacing: .3px; margin-right: auto; }  /* auto 把它推到最左 */
   .brand small { color: var(--dim); font-weight: 400; margin-left: 8px; }
   .stat { color: var(--dim); font-size: 13px; white-space: nowrap; }
   .stat b { color: var(--text); font-weight: 600; }
-  .dot {
+  .dot {   /* 连接状态的小圆点 */
     width: 8px; height: 8px; border-radius: 50%;
     background: var(--bad); display: inline-block; margin-right: 6px;
     box-shadow: 0 0 0 0 rgba(255,92,92,.6);
   }
-  .dot.on { background: var(--ok); box-shadow: 0 0 8px rgba(61,220,132,.8); }
+  .dot.on { background: var(--ok); box-shadow: 0 0 8px rgba(61,220,132,.8); }  /* JS 加 on 类变绿 */
 
-  /* 画面区 */
+  /* ---- 画面区 ---- */
   .stage {
-    position: relative; background: #000;
+    position: relative; background: #000;   /* 相对定位：让加载提示和对象列表绝对定位覆盖在上面 */
     display: flex; align-items: center; justify-content: center;
     min-height: 300px;
   }
-  canvas { display: block; width: 100%; height: auto; }
+  canvas { display: block; width: 100%; height: auto; }   /* 宽度自适应，高度按比例 */
 
-  .placeholder {
-    position: absolute; inset: 0;
+  .placeholder {   /* "等待视频流" 遮罩 */
+    position: absolute; inset: 0;   /* 等价 top/right/bottom/left: 0 */
     display: flex; flex-direction: column;
     align-items: center; justify-content: center;
     gap: 8px; color: var(--dim); font-size: 13px;
-    pointer-events: none;
+    pointer-events: none;   /* 不挡鼠标事件 */
   }
-  .placeholder.hide { display: none; }
-  .spinner {
+  .placeholder.hide { display: none; }   /* 收到第一帧后由 JS 加上 */
+  .spinner {   /* 纯 CSS 转圈，不依赖任何图片 */
     width: 26px; height: 26px; border-radius: 50%;
     border: 2px solid var(--line); border-top-color: #4cc2ff;
     animation: spin .9s linear infinite;
   }
   @keyframes spin { to { transform: rotate(360deg); } }
 
-  /* 右下角目标列表 */
+  /* ---- 右下角目标列表（按面积取前 6 个） ---- */
   .objs {
     position: absolute; right: 10px; bottom: 10px;
     display: flex; flex-direction: column; gap: 4px;
-    max-width: 46%;
+    max-width: 46%;   /* 不挡住画面主体 */
   }
   .obj {
     display: flex; align-items: center; gap: 7px;
     padding: 3px 9px 3px 7px;
-    background: rgba(10,14,19,.78);
+    background: rgba(10,14,19,.78);   /* 半透明底，压在画面上仍能看清字 */
     border: 1px solid rgba(255,255,255,.10);
     border-radius: 7px;
     font-size: 12px; font-variant-numeric: tabular-nums;
-    backdrop-filter: blur(6px);
+    backdrop-filter: blur(6px);   /* 毛玻璃，让底层画面虚化，字更清晰 */
   }
-  .obj i { width: 8px; height: 8px; border-radius: 2px; flex: none; }
-  .obj span { color: var(--dim); }
+  .obj i { width: 8px; height: 8px; border-radius: 2px; flex: none; }  /* 类别色块 */
+  .obj span { color: var(--dim); }   /* 置信度用次要色 */
 
-  @media (max-width: 560px) {
+  @media (max-width: 560px) {   /* 手机竖屏：隐藏部分状态项，避免挤成两行 */
     .stat:nth-of-type(n+4) { display: none; }
     .brand small { display: none; }
   }
@@ -101,6 +122,7 @@
 </head>
 <body>
 <div class="app">
+  <!-- 顶部状态条：右侧几个数字都由 JS 每秒刷新 -->
   <div class="bar">
     <div class="brand">YOLO 实时检测 <small>yolov8n · COCO 80</small></div>
     <div class="stat"><span class="dot" id="dot"></span><span id="conn">连接中</span></div>
@@ -110,7 +132,9 @@
     <div class="stat">目标 <b id="nobj">—</b></div>
   </div>
 
+  <!-- 画面区：一块 canvas 承担全部绘制 -->
   <div class="stage">
+    <!-- width/height 会在收到第一帧时按 header 里的 w/h 重设 -->
     <canvas id="cv" width="640" height="480"></canvas>
     <div class="placeholder" id="ph">
       <div class="spinner"></div>
@@ -121,8 +145,10 @@
 </div>
 
 <script>
+// ---------- 一次性取到所有要操作的 DOM，之后不再查 ----------
+// 反复 getElementById 会触发样式重算，虽然后果很小，但这是好习惯。
 const cv   = document.getElementById('cv');
-const ctx  = cv.getContext('2d', { alpha: false });
+const ctx  = cv.getContext('2d', { alpha: false });   // alpha:false：不透明画布，绘制更快
 const dot  = document.getElementById('dot');
 const conn = document.getElementById('conn');
 const elFps = document.getElementById('fps');
@@ -132,97 +158,138 @@ const elN   = document.getElementById('nobj');
 const elObjs= document.getElementById('objs');
 const ph    = document.getElementById('ph');
 
-// 每个类别固定一个色相，同一物体在每一帧颜色一致
+// 每个类别固定一个色相，同一物体在每一帧颜色一致。
+// 47 是随便挑的一个质数 —— 乘 47 再 mod 360 能让相邻类别的颜色差异很大，
+// 用 1、2 这种会因为颜色太接近而分不清。
 const colorOf = (id) => `hsl(${(id * 47) % 360} 88% 60%)`;
 
 let decoding = false;      // 防重入：解码没完成时丢掉新帧，避免排队堆积
-let lastVer  = -1;
+let lastVer  = -1;         // （保留字段，当前版本由服务端控制发送节奏，前端不再用它判重）
 
+// ==========================================================================
+// 画一个检测框 + 标签
+// d 的形状：{x1, y1, x2, y2, cls, name, conf}，坐标是原图像素
+// ==========================================================================
 function drawBox(d) {
-  const c = colorOf(d.cls);
+  const c = colorOf(d.cls);      // 这一类的固定颜色
   const x = d.x1, y = d.y1, w = d.x2 - d.x1, h = d.y2 - d.y1;
-  if (w < 2 || h < 2) return;
+  if (w < 2 || h < 2) return;    // 退化框（宽或高接近 0）不画
 
-  // 半透明填充 + 实线边框，看得清又不遮住物体
+  // 半透明填充 + 实线边框，看得清又不遮住物体。
+  // 这里把 "hsl(...)" 拼成 "hsla(... / .10)" 来加透明度：
+  // 现代浏览器支持 hsl 里直接写 / alpha，但拼 hsla 兼容性更老一些。
   ctx.fillStyle = c.replace(')', ' / .10)').replace('hsl', 'hsla');
   ctx.fillRect(x, y, w, h);
   ctx.strokeStyle = c;
   ctx.lineWidth = 2;
+  // +1 / -2 是让 2px 描边落在像素格内，避免半像素造成的模糊
   ctx.strokeRect(x + 1, y + 1, w - 2, h - 2);
 
   // 标签：类别 + 置信度，贴在框的上方（顶到边就画在框内）
   const label = `${d.name} ${d.conf.toFixed(2)}`;
   ctx.font = '600 13px -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif';
-  const tw = ctx.measureText(label).width;
-  const lh = 19;
+  const tw = ctx.measureText(label).width;   // 量出文字宽度，标签底色才能刚好包住
+  const lh = 19;                             // 标签高度
+  // 框上方的空间够（y - 19 - 2 >= 0）就画在上方，否则画进框里
   const ly = y - lh - 2 >= 0 ? y - lh - 2 : y + 2;
 
   ctx.fillStyle = c;
-  ctx.fillRect(x, ly, tw + 12, lh);
-  ctx.fillStyle = '#08131a';
-  ctx.textBaseline = 'middle';
+  ctx.fillRect(x, ly, tw + 12, lh);          // 实色标签底
+  ctx.fillStyle = '#08131a';                 // 深色字，和亮色底形成高对比
+  ctx.textBaseline = 'middle';               // 垂直居中基线
   ctx.fillText(label, x + 6, ly + lh / 2 + .5);
 }
 
+// ==========================================================================
+// 把一帧画到画布上：先贴图，再叠框，最后更新顶部数字
+// bmp: ImageBitmap（浏览器已解码好的位图，GPU 可直接贴）
+// m:   header JSON
+// ==========================================================================
 function render(bmp, m) {
+  // 分辨率变了就重设画布尺寸。注意：设 width/height 会清空画布并重置所有绘制状态，
+  // 所以只在真的变了的时候做。
   if (cv.width !== m.w || cv.height !== m.h) {
     cv.width = m.w; cv.height = m.h;
   }
-  ctx.drawImage(bmp, 0, 0);
-  for (const d of m.dets) drawBox(d);
+  ctx.drawImage(bmp, 0, 0);              // 原图铺满
+  for (const d of m.dets) drawBox(d);    // 框叠在上面
 
+  // 顶部读数（推理和延迟由服务端算好带过来，前端只负责显示）
   elFps.textContent = m.fps.toFixed(1);
   elInf.textContent = m.infer_ms.toFixed(1);
   elLat.textContent = m.lat_ms.toFixed(1);
   elN.textContent   = m.dets.length;
 
-  // 目标列表按面积从大到小，最多 6 条
-  const top = [...m.dets]
+  // 目标列表按面积从大到小，最多 6 条 —— 面积大的通常是主体，人眼也最先注意到
+  const top = [...m.dets]   // 展开成新数组，避免 sort 改动原数组
     .sort((a, b) => (b.x2 - b.x1) * (b.y2 - b.y1) - (a.x2 - a.x1) * (a.y2 - a.y1))
     .slice(0, 6);
+  // 用 innerHTML 一次性替换整个列表：比逐个 append 少触发几次重排
   elObjs.innerHTML = top.map(d =>
     `<div class="obj"><i style="background:${colorOf(d.cls)}"></i>${d.name}<span>${d.conf.toFixed(2)}</span></div>`
   ).join('');
 }
 
+// ==========================================================================
+// 建立 WebSocket 连接（断开后自动重连）
+// ==========================================================================
 function connect() {
+  // location.host 是"当前页面所在的地址:端口"，所以不管从哪台机器打开都能连对，
+  // 不需要在代码里写死 IP —— 这也是为什么这个页面能直接在手机上打开。
   const ws = new WebSocket(`ws://${location.host}/ws`);
-  ws.binaryType = 'arraybuffer';
+  ws.binaryType = 'arraybuffer';   // 关键：不加这行，二进制消息会变成 Blob，还得异步读
 
   ws.onopen = () => {
-    dot.classList.add('on');
+    dot.classList.add('on');       // 圆点变绿
     conn.textContent = '已连接';
   };
 
   ws.onclose = () => {
     dot.classList.remove('on');
     conn.textContent = '已断开，重连中…';
-    setTimeout(connect, 1500);
+    setTimeout(connect, 1500);     // 1.5 秒后重试（服务重启、网络闪断都能自愈）
   };
 
-  ws.onerror = () => ws.close();
+  ws.onerror = () => ws.close();   // 出错统一走 close 分支，避免重复处理
 
   ws.onmessage = async (ev) => {
-    if (decoding) return;          // 上一帧还在解码就丢掉这一帧，宁丢不排队
+    // ---- 防重入 ----
+    // createImageBitmap 是异步的（几十毫秒）。如果上一帧还没解码完就来新帧，
+    // 直接丢掉新的 —— 宁可少显示一帧，也不能让解码任务排队堆积。
+    if (decoding) return;
     decoding = true;
     try {
       const total = ev.data.byteLength;
+
+      // ---- 解析协议：4 字节长度 ----
+      // DataView 在 ArrayBuffer 上按指定字节序读：getUint32(偏移, 小端=true)。
+      // 这里的大小端必须和 Python 端 struct.pack('<I', ...) 的 '<' 对上。
       const hlen  = new DataView(ev.data).getUint32(0, true);
+
+      // ---- 中间那段是 JSON ----
+      // new Uint8Array(buffer, byteOffset, length) 是"视图"，不复制数据。
+      // TextDecoder 把 UTF-8 字节解成字符串，JSON.parse 再解成对象。
       const meta  = JSON.parse(new TextDecoder().decode(new Uint8Array(ev.data, 4, hlen)));
+
+      // ---- 剩下的全是 JPEG ----
+      // 包成 Blob 再交给 createImageBitmap：让浏览器自带的解码器干活（通常在 GPU/原生线程），
+      // 比手写 JS 解 JPEG 快几个数量级。
       const blob  = new Blob([new Uint8Array(ev.data, 4 + hlen, total - 4 - hlen)], { type: 'image/jpeg' });
       const bmp   = await createImageBitmap(blob);
       render(bmp, meta);
-      bmp.close();
-      ph.classList.add('hide');
+      bmp.close();                     // 及时释放位图，否则连续 20fps 会把内存吃光
+      ph.classList.add('hide');        // 第一帧到了，藏掉"等待视频流"
     } catch (e) {
+      // 单帧解析失败不该影响后续：打条警告继续，下一帧还是好的
       console.warn('帧解析失败', e);
     } finally {
+      // 无论成功失败都要解锁，否则一次异常就会让画面永久卡住
       decoding = false;
     }
   };
 }
 
-connect();
+connect();   // 页面加载即开始连接
 </script>
 </body>
 </html>

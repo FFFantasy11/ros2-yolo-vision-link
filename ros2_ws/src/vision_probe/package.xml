@@ -1,19 +1,30 @@
 <?xml version="1.0"?>
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<!--
+  ==========================================================================
+  vision_probe 的包清单（ament_cmake 类型）
+
+  这是三个包里依赖最少的：只有 rclcpp 和 sensor_msgs，
+  不依赖 OpenCV、不依赖 torch。所以它能在任何装了 ros-base 的机器上直接编译，
+  排障时可以先跑它，确认「消息到底有没有到」。
+  ==========================================================================
+-->
 <package format="3">
   <name>vision_probe</name>
   <version>1.0.0</version>
+
   <description>
     链路探针：订阅 CompressedImage，统计帧率、带宽、帧间隔分位与端到端延迟。
     用于验收和排障，不参与正式运行。
   </description>
+
   <maintainer email="FFFantasy11@users.noreply.github.com">FFFantasy11</maintainer>
   <license>MIT</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
 
-  <depend>rclcpp</depend>
-  <depend>sensor_msgs</depend>
+  <depend>rclcpp</depend>       <!-- ROS 2 C++ 客户端库 -->
+  <depend>sensor_msgs</depend>  <!-- CompressedImage，含 header.stamp 用于算延迟 -->
 
   <export>
     <build_type>ament_cmake</build_type>

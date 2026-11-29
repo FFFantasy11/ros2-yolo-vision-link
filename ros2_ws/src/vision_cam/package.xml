@@ -1,22 +1,39 @@
 <?xml version="1.0"?>
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<!--
+  ==========================================================================
+  vision_cam 的包清单（package format 3）
+
+  这个文件是 ROS 2 的「身份证」：colcon 靠它决定用哪种构建系统、
+  rosdep 靠它装依赖、ros2 pkg 靠它列信息。
+  ==========================================================================
+-->
 <package format="3">
+  <!-- 包名必须与 CMakeLists.txt 的 project() 和目录名三者一致 -->
   <name>vision_cam</name>
   <version>1.0.0</version>
+
   <description>
     树莓派端 USB 摄像头采集节点：V4L2 取流 -> JPEG -> sensor_msgs/CompressedImage。
     QoS 固定为 BEST_EFFORT + KEEP_LAST(1)，从物理上杜绝实时视频流的队列积压。
   </description>
+
+  <!-- 维护者与许可证是发布到 ROS 索引时的必填项 -->
   <maintainer email="FFFantasy11@users.noreply.github.com">FFFantasy11</maintainer>
   <license>MIT</license>
 
+  <!-- buildtool_depend：构建工具的依赖，不参与运行。
+       ament_cmake 提供 find_package(ament_cmake) 与 install()/ament_package() -->
   <buildtool_depend>ament_cmake</buildtool_depend>
 
-  <depend>rclcpp</depend>
-  <depend>sensor_msgs</depend>
-  <depend>libopencv-dev</depend>
+  <!-- depend = build_depend + build_export_depend + exec_depend 的简写。
+       编译和运行都要的普通依赖用这个即可。 -->
+  <depend>rclcpp</depend>       <!-- ROS 2 的 C++ 客户端库 -->
+  <depend>sensor_msgs</depend>  <!-- sensor_msgs/msg/CompressedImage 消息类型 -->
+  <depend>libopencv-dev</depend> <!-- cv::VideoCapture / cv::imencode。rosdep key 见 rosdep/base.yaml -->
 
   <export>
+    <!-- 告诉 colcon / ROS 2 本包用 ament_cmake 构建（对应 ament_python 是另一种） -->
     <build_type>ament_cmake</build_type>
   </export>
 </package>

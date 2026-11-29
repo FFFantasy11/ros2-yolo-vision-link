@@ -1,30 +1,57 @@
+# ============================================================================
+# 树莓派端采集节点：用户级 systemd 服务单元
+#
+# 这是模板文件（.in 后缀），不能直接拷进 systemd 目录使用：
+#   @HOME@ 由 scripts/pi/install_service.sh 在安装时替换成实际家目录。
+#
+# 为什么用「用户级」而不是系统级（/etc/systemd/system）：
+#   系统级需要 sudo，而树莓派的 sudo 要密码，没法全自动安装。
+#   用户级配合 loginctl enable-linger，效果等价——上电即跑，不需要登录。
+# ============================================================================
+
 [Unit]
-# 树莓派端采集节点：用户级 systemd 服务
-# @HOME@ 由 scripts/pi/install_service.sh 在安装时替换成实际家目录
 Description=vision_cam - 树莓派 USB 摄像头采集节点（V4L2 -> CompressedImage）
 Documentation=file://@HOME@/vision_project/README.md
-# 摄像头是本地设备，但 DDS 需要有线口 up，所以等网络就绪
+
+# 摄像头本身是本地设备，不依赖网络；但 DDS 需要有线口已经 up 且拿到地址，
+# 否则 Fast DDS 会挑到 wlan0 上去发布，主机就收不到。
+#   Wants=    弱依赖：网络起不来也启动，只是会缺 DDS 通道
+#   After=    顺序：等 network-online 就绪再起
 After=network-online.target
 Wants=network-online.target
 
 [Service]
+# simple：ExecStart 启动的进程就是主进程，不用额外通知
 Type=simple
 WorkingDirectory=@HOME@/vision_project/ros2_ws
-# 强制 DDS 走有线口：不设这个，视频流会跑到 WiFi 上，帧间隔 p99 从 52ms 恶化到 210ms
+
+# 强制 DDS 走有线口。不设这个，视频流会跑到 WiFi 上，
+# 帧间隔 p99 从 52ms 恶化到 210ms（实测）。
 Environment=FASTRTPS_DEFAULT_PROFILES_FILE=@HOME@/vision_project/config/wire.xml
+# ROS_DOMAIN_ID：同一网络里多套 ROS 靠它隔离，两端必须一致（默认 0）
 Environment=ROS_DOMAIN_ID=0
-# 通过 bash 载入 ROS 环境；exec 让 cam_node 成为主进程，systemd 才能真正管住它
-# （若写成 source ... && cam_node，杀服务时 cam_node 会变成孤儿并占住摄像头）
+
+# 必须用 bash -c 才能 source 环境脚本；关键是末尾的 exec——
+# exec 让 cam_node 替换掉 bash，成为真正的主进程。
+# 如果写成 `source ... && cam_node`（没有 exec），主进程是 bash，
+# systemctl stop 只会杀掉 bash，cam_node 变成孤儿进程继续占着摄像头，
+# 下次启动就会「Device or resource busy」。
 ExecStart=/bin/bash -c 'source /opt/ros/jazzy/setup.bash && source @HOME@/vision_project/ros2_ws/install/setup.bash && exec @HOME@/vision_project/ros2_ws/install/vision_cam/lib/vision_cam/cam_node --ros-args --params-file @HOME@/vision_project/ros2_ws/install/vision_cam/share/vision_cam/config/cam.yaml'
 
-# 摄像头偶尔枚举慢，失败就重试；60 秒内超过 5 次则停下，避免把日志刷爆
+# 摄像头偶尔枚举慢（USB 刚上电时），失败就重试。
+# always：正常退出也重启，这样「拔插摄像头后自动恢复」。
 Restart=always
 RestartSec=3
+# 限流：60 秒内重启超过 5 次就判定为持续故障，停止重启。
+# 没有这组限制，反复失败会把 journal 刷爆、把 CPU 占满。
 StartLimitIntervalSec=60
 StartLimitBurst=5
 
+# 日志交给 journald：journalctl --user -u vision-cam -f 看实时输出
 StandardOutput=journal
 StandardError=journal
 
 [Install]
+# default.target = 用户会话的默认目标（等价于系统级的 multi-user.target）。
+# enable 之后才会开机自启；再配合 linger 才能在未登录时运行。
 WantedBy=default.target
