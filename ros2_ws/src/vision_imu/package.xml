@@ -1,0 +1,33 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<!--
+  ==========================================================================
+  vision_imu 的包清单（package format 3）
+
+  与 vision_cam 保持同一套结构：ament_cmake + C++，不引入任何第三方库。
+  这里没有 libopencv-dev 之类的依赖，因为读 I2C 只用 Linux 自带的
+  <linux/i2c-dev.h> + ioctl，属于 libc 范围，不需要额外 apt 包。
+  ==========================================================================
+-->
+<package format="3">
+  <name>vision_imu</name>
+  <version>1.0.0</version>
+
+  <description>
+    树莓派端 MPU6050 采集节点：I2C 读原始六轴数据 -> sensor_msgs/Imu。
+    只发原始测量值，姿态解算交给主机端的 imu_filter_madgwick——
+    这样滤波参数可以在主机上随时调，不必重启树莓派。
+  </description>
+
+  <maintainer email="FFFantasy11@users.noreply.github.com">FFFantasy11</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend>rclcpp</depend>       <!-- ROS 2 C++ 客户端库 -->
+  <depend>sensor_msgs</depend>  <!-- sensor_msgs/msg/Imu 消息类型 -->
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

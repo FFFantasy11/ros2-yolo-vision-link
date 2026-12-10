@@ -72,12 +72,13 @@ sync_one() {
 
 case "$TARGET" in
     # sync_one <ssh目标> <DDS配置后缀> <要编译的包>
-    pi)   sync_one "$PI_HOST"   pi   vision_cam ;;
+    # Pi 上有两个 C++ 包：采集（vision_cam）与 IMU 采集（vision_imu）
+    pi)   sync_one "$PI_HOST"   pi   "vision_cam vision_imu" ;;
     # 主机上有两个包：Python 的 detect（不编译，只安装）和 C++ 的 probe（要编译）
     host) sync_one "$HOST_HOST" host "vision_detect vision_probe" ;;
     all)
         # 先 Pi 后主机：主机节点启动时就要收流，Pi 先起来发现更快
-        sync_one "$PI_HOST"   pi   vision_cam
+        sync_one "$PI_HOST"   pi   "vision_cam vision_imu"
         sync_one "$HOST_HOST" host "vision_detect vision_probe"
         ;;
     *)

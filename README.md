@@ -43,7 +43,7 @@
 
 ## 架构
 
-三个 ROS 2 节点，靠一个话题交接，彼此不需要认识对方：
+四个 ROS 2 节点（视频链路三个，加一个可选的 IMU 采集），靠话题交接，彼此不需要认识对方：
 
 ![节点协作](docs/images/node-graph.svg)
 
@@ -52,6 +52,10 @@
 | `vision_cam` | 树莓派 5 | **C++** | V4L2 取流 → JPEG → 发布 `/image_raw/compressed`。`VIDIOC_S_CTRL` 直写曝光/增益 |
 | `vision_detect` | 主机 | **Python** | 订阅话题 → YOLOv8 推理 → 内置 HTTP + WebSocket 推流，兼网页服务器 |
 | `vision_probe` | 主机 | **C++** | 只订阅不推理，测帧率/带宽/帧间隔分位/延迟，排障用 |
+| `vision_imu` | 树莓派 5 | **C++** | I2C 读 MPU6050 原始六轴 → 发布 `/imu/data_raw`；姿态在主机端融合 |
+
+> 上面的架构图只画了视频链路。IMU 是可选外设，接入后与 `vision_cam` 并行，
+> 两条流互不依赖（详见下方「IMU 姿态（可选）」）。
 
 **为什么推理是 Python**：OpenCV 4.6 的 DNN 模块加载 YOLOv8 会在检测头 `Add` 节点
 断言失败，onnxsim 融合后 `forward()` 又报形状错误；onnxruntime 的 C++ 头文件拿不到。
@@ -70,7 +74,8 @@ vision_project/
 │   └── src/
 │       ├── vision_cam/           [C++ / ament_cmake] 树莓派采集节点
 │       ├── vision_detect/        [Python / ament_python] 推理 + 网页服务
-│       └── vision_probe/         [C++ / ament_cmake] 链路探针
+│       ├── vision_probe/         [C++ / ament_cmake] 链路探针
+│       └── vision_imu/           [C++ / ament_cmake] 树莓派 MPU6050 采集（可选）
 ├── scripts/
 │   ├── deploy.sh                 一条命令同步 + 编译到两台机器
 │   ├── backup.sh                 生成可恢复的备份快照
@@ -98,6 +103,7 @@ vision_project/
 
 - 树莓派 5（4 GB 起）+ 官方 27W 电源（普通 5V/3A 会把 USB 口限流到 600 mA，画面会掉帧）
 - UVC 免驱 USB 摄像头（`/dev/video0`）
+- （可选）MPU6050 / GY-521 六轴模块，接 I2C-1 的 pin 3/5，见「IMU 姿态（可选）」
 - 上位机：x86_64，8 核以上（推理是 CPU 跑的）
 - 一根网线（可选但强烈推荐：直连后延迟从毫秒级抖动的 WiFi 变成亚毫秒）
 
@@ -143,7 +149,7 @@ cd ros2_ws
 source /opt/ros/jazzy/setup.bash
 
 # 树莓派
-colcon build --packages-select vision_cam --cmake-args -DCMAKE_BUILD_TYPE=Release
+colcon build --packages-select vision_cam vision_imu --cmake-args -DCMAKE_BUILD_TYPE=Release
 
 # 主机
 colcon build --packages-select vision_detect vision_probe --symlink-install
@@ -260,6 +266,104 @@ bash scripts/host/install_shortcut.sh
 | `VISION_PYTHON` | `~/venv/bin/python3` | 带 torch 的解释器路径 |
 | `VISION_PROJECT` | `~/vision_project` | 项目根目录（脚本默认值） |
 
+## IMU 姿态（可选）
+
+MPU6050 接在树莓派的 I2C-1 上，与摄像头**物理上完全独立**（一个走 USB、一个走 I2C），
+可以同时工作。
+
+### 接线
+
+| GY-521 | 树莓派 40 针 | 说明 |
+|---|---|---|
+| VCC | pin 1（3.3 V） | 模块带 LDO 也能接 5 V，但 3.3 V 与 GPIO 电平一致最稳 |
+| GND | pin 6 | |
+| SDA | pin 3（GPIO2/SDA1） | |
+| SCL | pin 5（GPIO3/SCL1） | |
+
+上拉电阻不用外加：GY-521 板载 4.7 kΩ 与 Pi 板载 1.8 kΩ 并联约 1.3 kΩ，400 kHz 可用。
+`AD0` 接地 = 地址 `0x68`（默认就是它），接 3.3 V 则变成 `0x69`。
+`INT` 不接——第一版靠定时轮询，不用数据就绪中断。
+
+### 先验硬件，再谈软件
+
+```bash
+# 1. 设备在不在（应出现 0x68）
+i2cdetect -y 1
+
+# 2. 读 WHO_AM_I，应为 0x68（兼容片可能是 0x72 / 0x98）
+i2cget -y 1 0x68 0x75
+```
+
+两条都正常再往下。若报 `Permission denied`，把用户加进 `i2c` 组——
+`i2c-tools` 的 udev 规则会把 `/dev/i2c-1` 的所属组设成 `i2c` 而不是 `dialout`。
+
+### 启动
+
+```bash
+# 树莓派：采原始数据（启动时需静止约 2 秒做零偏校准）
+ros2 run vision_imu imu_node --ros-args \
+  --params-file ros2_ws/install/vision_imu/share/vision_imu/config/imu.yaml
+
+# 主机：融合成姿态
+bash scripts/host/start_imu_fusion.sh        # start | stop | status | restart
+```
+
+| 话题 | 谁发 | 内容 |
+|---|---|---|
+| `/imu/data_raw` | `vision_imu`（Pi） | 原始加速度/角速度；`orientation_covariance[0] = -1` 表示无姿态估计 |
+| `/imu/data` | `imu_filter_madgwick`（主机） | 融合后的四元数 |
+
+这两个名字不是随便起的：madgwick 2.x 把输入写死成 `imu/data_raw`、输出写死成 `imu/data`，
+没有 `imu_topic` 参数可改，所以 Pi 端必须发 `data_raw` 才能直接对接。
+
+### 参数
+
+`ros2_ws/src/vision_imu/config/imu.yaml`
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `device` / `address` | `/dev/i2c-1` / 104 | `104` 即 `0x68`；yaml 用十进制避免解析歧义 |
+| `rate_hz` | 100.0 | I2C 读 14 字节约 0.4 ms，占空比 4% |
+| `gyro_range_dps` | 500 | 65.5 LSB/(°/s)，手晃和转向都够 |
+| `accel_range_g` | 2 | 16384 LSB/g，四档里最灵敏 |
+| `dlpf` | 3 | 44 Hz 硬件低通，压在 Nyquist(50 Hz) 以下 |
+| `calibrate` / `calib_samples` | true / 200 | 静止 2 秒取陀螺零偏 |
+| `topic` | `/imu/data_raw` | 必须与 madgwick 的输入约定一致 |
+
+### 两个必须知道的坑
+
+**1. 多个 madgwick 实例会让姿态"乱跳"。** 两个实例同时发布 `/imu/data`，
+订阅方交替收到两套姿态，现象很像"滤波发散了"，实际是两个数据源。
+`start_imu_fusion.sh` 在 `start` 和 `stop` 里都做了兜底清理，别绕过脚本手工 `ros2 run`。
+
+**2. 必须设 `constant_dt`。** madgwick 默认拿消息头时间差当积分步长。
+实测上游只要出现一次 276 ms 的调度空档，单步积分就把姿态翻过去（输出变成 178° 的错误值），
+之后再也收敛不回来。脚本固定 `constant_dt:=0.01`：丢帧只让时间轴慢一点，姿态不会崩。
+
+### MPU6050 的能力边界
+
+六轴、没有磁力计：
+
+| 量 | 能力 |
+|---|---|
+| roll / pitch | 有重力当绝对参考，长期稳定，误差约 ±1~2° |
+| yaw | 无绝对参考，靠陀螺积分，**必然漂移**（校零后典型 1~5°/分钟） |
+
+要绝对航向就得加磁力计、换 9 轴（ICM20948 / BNO055），或者做视觉惯性融合——
+后者还要解决相机与 IMU 的时间同步和外参标定，是另一个量级的工作。
+
+### 与摄像头共存
+
+两者不抢硬件（USB vs I2C），CPU 也远不到瓶颈：`cam_node` 约 0.3 核、`imu_node` 不到 0.05 核，
+而 Pi 5 有四核。真正要盯的是**调度抖动**——JPEG 编码是 CPU 密集型的大块操作，
+若与 IMU 定时器落在同一核上，采样周期会出现几十毫秒的抖动。
+
+```bash
+ros2 topic hz /imu/data_raw      # Jazzy 的 hz 默认按 sensor data QoS 订阅，直接可用
+```
+
+周期标准差超过 1 ms，就给两个服务绑不同核（systemd 的 `CPUAffinity=`）。
+
 ## 性能实测
 
 同一套硬件、同一段画面，C++ 采集节点替换 Python 版后的对比：
@@ -288,6 +392,10 @@ bash scripts/host/install_shortcut.sh
 | 串口命令把 SSH 会话自己杀了 | `pkill -f "xxx.py"` 匹配到了自己的命令行 | 用 pidfile，或 `pkill -f "xxx[.]py"` |
 | 帧率只有 10 fps | 用了 MJPG，或 `buffers=1`，或自动曝光在来回调 | `fourcc: YUYV`、`buffers: 4`、`lock_controls: true` |
 | import cv2 / torch 失败 | numpy 被升到 2.x | `pip install "numpy==1.26.4" --force-reinstall` |
+| `i2cdetect -y 1` 报 Permission denied | `i2c-tools` 的 udev 规则把设备组设成 `i2c` | `sudo usermod -aG i2c $USER`，重新登录 |
+| `i2cdetect` 全空、`i2cget` 无应答 | 接线错、模块没供电、地址不对 | 查 SDA/SCL 是否接反、`AD0` 是否接地（`0x68`） |
+| 姿态数值在跳而不是发散 | 同时跑了多个 `imu_filter_madgwick` 实例 | `start_imu_fusion.sh stop` 会清理全部实例 |
+| IMU 一启动 yaw 就快速漂 | 没做零偏校准，或校准时机身在动 | 静止后重启节点，看日志里的 σ 是否小于阈值 |
 
 ## 文档
 

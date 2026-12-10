@@ -13,6 +13,15 @@
 Description=vision_cam - 树莓派 USB 摄像头采集节点（V4L2 -> CompressedImage）
 Documentation=file://@HOME@/vision_project/README.md
 
+# 摄像头不存在就根本不启动。
+#   没有这一行时：服务上电即启动 → open 失败退出 → Restart=always 拉起 → 再失败，
+#   60 秒内触发 StartLimitBurst 进入 failed，此后即使插上摄像头也不会自动恢复。
+#   加上 Condition 后：条件不满足时 systemd 直接跳过（status=condition、不计重启次数），
+#   摄像头一插上（或重启）就会自然启动。
+#   注意：Condition 只在服务「启动时刻」判定一次，运行中拔掉摄像头不会因此退出，
+#   而是由 cam_node 自己的读帧失败逻辑处理，仍需 Restart 兜底。
+ConditionPathExists=/dev/video0
+
 # 摄像头本身是本地设备，不依赖网络；但 DDS 需要有线口已经 up 且拿到地址，
 # 否则 Fast DDS 会挑到 wlan0 上去发布，主机就收不到。
 #   Wants=    弱依赖：网络起不来也启动，只是会缺 DDS 通道

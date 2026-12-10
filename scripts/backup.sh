@@ -64,10 +64,13 @@ scp -q "$HOST_HOST":'~/vision_project/ros2_ws/install/vision_probe/lib/vision_pr
 scp -q "$HOST_HOST":'~/Desktop/*.desktop' "$DEST/01-主机端/桌面快捷方式/" 2>/dev/null || true
 
 # ── 02 树莓派端 ─────────────────────────────────────────────────────────────
-cp -r "$PROJ/ros2_ws/src/vision_cam" "$DEST/02-树莓派端/ros2_ws/src/"
+cp -r "$PROJ/ros2_ws/src/vision_cam" "$PROJ/ros2_ws/src/vision_imu" \
+      "$DEST/02-树莓派端/ros2_ws/src/"
 cp -r "$PROJ/scripts/pi" "$DEST/02-树莓派端/scripts/"
 scp -q "$PI_HOST":'~/vision_project/ros2_ws/install/vision_cam/lib/vision_cam/cam_node' \
     "$DEST/02-树莓派端/可执行文件/" 2>/dev/null || echo "  (跳过 cam_node，树莓派未连接)"
+scp -q "$PI_HOST":'~/vision_project/ros2_ws/install/vision_imu/lib/vision_imu/imu_node' \
+    "$DEST/02-树莓派端/可执行文件/" 2>/dev/null || echo "  (跳过 imu_node，树莓派未连接)"
 # 备份「已安装」的 unit 而不是模板，因为里面的家目录已经替换过了，可直接用
 scp -q "$PI_HOST":'~/.config/systemd/user/vision-cam.service' \
     "$DEST/02-树莓派端/systemd/" 2>/dev/null || true
