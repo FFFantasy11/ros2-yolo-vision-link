@@ -2,6 +2,7 @@
 <!--
   ==========================================================================
   浏览器端：接收 WebSocket 推来的 [长度][JSON][JPEG]，把图画出来再把框画上去
+           同时用 header 里的 IMU 姿态驱动一个 3D 立方体
   ==========================================================================
 
   【这个文件为什么存在】
@@ -16,8 +17,33 @@
 
   【数据格式】
     byte 0~3     uint32 小端：header 有多少字节（记作 N）
-    byte 4~4+N   UTF-8 JSON：{w, h, dets:[{x1,y1,x2,y2,cls,name,conf}], fps, infer_ms, lat_ms, n}
+    byte 4~4+N   UTF-8 JSON：{w, h, dets:[{x1,y1,x2,y2,cls,name,conf}], fps, infer_ms, lat_ms, n, imu?}
     byte 4+N~    JPEG 原始字节
+
+    另有一种纯文本帧（只在没有图像时出现，约 30Hz）：
+    {"imu": {q:[x,y,z,w], rpy:[roll,pitch,yaw], age:ms}}
+
+  ==========================================================================
+  【3D 立方体是怎么画出来的 —— 为什么不用 three.js】
+    整个项目是离线环境，不能依赖 CDN；为画一个会转的方块引入 500KB 的库
+    也不划算。这里用 canvas 2D 自己做透视投影，总共不到 150 行：
+      1. 四元数 -> 3x3 旋转矩阵（qToMat）
+      2. 8 个立方体顶点左乘旋转矩阵 -> 世界坐标
+      3. 世界坐标 -> 相机坐标（lookAt 基向量点乘）-> 透视除法 -> 屏幕像素
+      4. 6 个面按平均深度从远到近排序，半透明填充 + 背面提亮
+    数学是完整的，不是"CSS 假装 3D"，所以能画出真正的地平参考网格
+    和穿过立方体的世界坐标轴 —— 看一眼就知道机器歪了多少度。
+
+  【ENU 约定】
+    madgwick 用 world_frame:=enu，所以世界坐标是"东-北-天"（x=东, y=北, z=天）。
+    立方体 z 轴朝天；IMU 平放时立方体正立。传感器倒着装就会显示成倒的，
+    这是真实的姿态，不是 bug —— 装好之后按"置零"，以当前方向作为基准。
+
+  【为什么有"置零"】
+    MPU6050 是六轴，yaw 没有绝对参考，一上电 yaw 就是任意值。
+    置零做的是 q_rel = q_zero⁻¹ ⊗ q_now：把当前姿态定义为 identity。
+    注意这只改变显示，不改数据；roll/pitch 原本就由重力确定，置零与否差别不大，
+    但 yaw 会从"上电时的随机值"变成"相对零点的变化量"，看起来才合理。
 -->
 <html lang="zh-CN">
 <head>
@@ -34,6 +60,9 @@
     --dim: #8b9bad;       /* 次要文字 */
     --ok: #3ddc84;        /* 已连接（绿） */
     --bad: #ff5c5c;       /* 断开（红） */
+    --ax-x: #ff6b7a;      /* 世界 X 轴（红） */
+    --ax-y: #3ddc84;      /* 世界 Y 轴（绿） */
+    --ax-z: #4cc2ff;      /* 世界 Z 轴（蓝） */
   }
   * { box-sizing: border-box; }   /* 让 padding 算在宽高里，布局好算 */
   html, body {
@@ -46,7 +75,7 @@
     padding: 20px;
   }
   .app {
-    width: 100%; max-width: 1040px;
+    width: 100%; max-width: 1120px;
     background: var(--panel);
     border: 1px solid var(--line);
     border-radius: 14px;
@@ -73,13 +102,18 @@
   }
   .dot.on { background: var(--ok); box-shadow: 0 0 8px rgba(61,220,132,.8); }  /* JS 加 on 类变绿 */
 
+  /* ---- 主体：左视频 / 右姿态 ---- */
+  .main { display: flex; align-items: stretch; }
+
   /* ---- 画面区 ---- */
   .stage {
     position: relative; background: #000;   /* 相对定位：让加载提示和对象列表绝对定位覆盖在上面 */
     display: flex; align-items: center; justify-content: center;
     min-height: 300px;
+    flex: 1 1 auto; min-width: 0;           /* min-width:0 允许它被压窄（flex 默认不肯缩） */
   }
-  canvas { display: block; width: 100%; height: auto; }   /* 宽度自适应，高度按比例 */
+  canvas { display: block; }
+  #cv { width: 100%; height: auto; }        /* 视频画布：宽度自适应，高度按比例 */
 
   .placeholder {   /* "等待视频流" 遮罩 */
     position: absolute; inset: 0;   /* 等价 top/right/bottom/left: 0 */
@@ -114,6 +148,61 @@
   .obj i { width: 8px; height: 8px; border-radius: 2px; flex: none; }  /* 类别色块 */
   .obj span { color: var(--dim); }   /* 置信度用次要色 */
 
+  /* ==================== 右侧：姿态 3D ==================== */
+  .side {
+    flex: none; width: 320px;
+    border-left: 1px solid var(--line);
+    padding: 12px 14px 14px;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .side-head {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 12px; color: var(--dim); letter-spacing: .3px;
+  }
+  .tag {   /* IMU 状态胶囊：等待 / 在线 / 离线 三态，靠加类切换 */
+    padding: 2px 9px; border-radius: 999px; font-size: 11px;
+    background: #16202b; border: 1px solid var(--line); color: var(--dim);
+  }
+  .tag.on  { color: var(--ok); border-color: rgba(61,220,132,.45);
+             background: rgba(61,220,132,.10); }
+  .tag.bad { color: var(--bad); border-color: rgba(255,92,92,.40);
+             background: rgba(255,92,92,.10); }
+
+  .cube-wrap {   /* 画布的容器：吃掉面板里除标题/读数/按钮之外的全部高度 */
+    position: relative; width: 100%;
+    flex: 1 1 auto;
+    min-height: 200px;   /* 窄屏下父容器高度是自动的，flex:1 会塌成 0，靠它兜底 */
+    background: radial-gradient(circle at 50% 40%, #17242f 0%, #0b1118 72%);
+    border: 1px solid var(--line); border-radius: 10px;
+    overflow: hidden;
+  }
+  #cv3 { position: absolute; inset: 0; width: 100%; height: 100%; }
+
+  .rpy { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  .rpy div {
+    background: #0e1620; border: 1px solid var(--line);
+    border-radius: 8px; padding: 5px 6px; text-align: center;
+  }
+  .rpy span { display: block; font-size: 10.5px; color: var(--dim); letter-spacing: .5px; }
+  .rpy b { font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
+
+  .side-foot { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .side-foot button {
+    font: inherit; font-size: 12px; padding: 5px 11px;
+    border-radius: 7px; border: 1px solid var(--line);
+    background: #17222d; color: var(--text); cursor: pointer;
+    transition: background .15s, border-color .15s;
+  }
+  .side-foot button:hover { background: #1e2c3a; border-color: #33506b; }
+  .side-foot button:active { background: #14202b; }
+  .hint { font-size: 10.5px; color: var(--dim); margin-left: auto; }
+
+  /* ---- 窄屏：视频和姿态改成上下排 ---- */
+  @media (max-width: 900px) {
+    .main { flex-direction: column; }
+    .side { width: auto; border-left: 0; border-top: 1px solid var(--line); }
+    .cube-wrap { flex: none; height: 280px; }   /* 上下排时给个固定高度，不然会撑满整屏 */
+  }
   @media (max-width: 560px) {   /* 手机竖屏：隐藏部分状态项，避免挤成两行 */
     .stat:nth-of-type(n+4) { display: none; }
     .brand small { display: none; }
@@ -132,15 +221,38 @@
     <div class="stat">目标 <b id="nobj">—</b></div>
   </div>
 
-  <!-- 画面区：一块 canvas 承担全部绘制 -->
-  <div class="stage">
-    <!-- width/height 会在收到第一帧时按 header 里的 w/h 重设 -->
-    <canvas id="cv" width="640" height="480"></canvas>
-    <div class="placeholder" id="ph">
-      <div class="spinner"></div>
-      <div>等待视频流…</div>
+  <div class="main">
+    <!-- 画面区：一块 canvas 承担全部绘制 -->
+    <div class="stage">
+      <!-- width/height 会在收到第一帧时按 header 里的 w/h 重设 -->
+      <canvas id="cv" width="640" height="480"></canvas>
+      <div class="placeholder" id="ph">
+        <div class="spinner"></div>
+        <div>等待视频流…</div>
+      </div>
+      <div class="objs" id="objs"></div>
     </div>
-    <div class="objs" id="objs"></div>
+
+    <!-- 姿态区：canvas 画立方体，下面三个数字和两个按钮 -->
+    <aside class="side">
+      <div class="side-head">
+        <span>姿态 · 3D</span>
+        <span class="tag" id="imuTag">等待 IMU</span>
+      </div>
+      <div class="cube-wrap">
+        <canvas id="cv3"></canvas>
+      </div>
+      <div class="rpy">
+        <div><span>ROLL</span><b id="rRoll">—</b></div>
+        <div><span>PITCH</span><b id="rPitch">—</b></div>
+        <div><span>YAW</span><b id="rYaw">—</b></div>
+      </div>
+      <div class="side-foot">
+        <button id="btnZero" title="把当前姿态定义为 0°，之后显示的就是相对变化">置零</button>
+        <button id="btnReset" title="回到 ENU 绝对姿态（平放时立方体正立）">复位</button>
+        <span class="hint">六轴无磁力计，Yaw 会漂</span>
+      </div>
+    </aside>
   </div>
 </div>
 
@@ -157,6 +269,14 @@ const elLat = document.getElementById('lat');
 const elN   = document.getElementById('nobj');
 const elObjs= document.getElementById('objs');
 const ph    = document.getElementById('ph');
+
+// 3D 视图
+const cv3   = document.getElementById('cv3');
+const ctx3  = cv3.getContext('2d');
+const elTag = document.getElementById('imuTag');
+const elR   = document.getElementById('rRoll');
+const elP   = document.getElementById('rPitch');
+const elY_w = document.getElementById('rYaw');
 
 // 每个类别固定一个色相，同一物体在每一帧颜色一致。
 // 47 是随便挑的一个质数 —— 乘 47 再 mod 360 能让相邻类别的颜色差异很大，
@@ -228,7 +348,362 @@ function render(bmp, m) {
   elObjs.innerHTML = top.map(d =>
     `<div class="obj"><i style="background:${colorOf(d.cls)}"></i>${d.name}<span>${d.conf.toFixed(2)}</span></div>`
   ).join('');
+
+  // 姿态跟着这一帧一起过来了 —— 顺带更新，保证"画面和姿态同一时刻"
+  if (m.imu) setImu(m.imu);
 }
+
+// ==========================================================================
+// 3D 部分：向量 / 四元数工具
+//
+// 全部用长度为 3 的普通数组表示向量。写成这么原始是因为：
+// 这里只有 8 个顶点，手写比引入 gl-matrix 更清楚，出问题也容易对。
+// ==========================================================================
+const vsub   = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const vadd   = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const vmul   = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+const vdot   = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const vcross = (a, b) => [
+  a[1] * b[2] - a[2] * b[1],
+  a[2] * b[0] - a[0] * b[2],
+  a[0] * b[1] - a[1] * b[0],
+];
+const vnorm  = (a) => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+
+// 四元数统一用 [x, y, z, w] —— 和 ROS 的 geometry_msgs/Quaternion 字段顺序一致，
+// 后端直接按这个顺序发过来，前端不用记两套约定。
+const qConj  = (q) => [-q[0], -q[1], -q[2], q[3]];
+const qNorm  = (q) => { const l = Math.hypot(q[0], q[1], q[2], q[3]) || 1; return [q[0]/l, q[1]/l, q[2]/l, q[3]/l]; };
+
+// Hamilton 积 a ⊗ b：先做 b 的旋转，再做 a 的旋转。
+// 置零时要用 q_zero⁻¹ ⊗ q_now，顺序反了会得到"越置零越歪"的反效果。
+function qMul(a, b) {
+  return [
+    a[3]*b[0] + a[0]*b[3] + a[1]*b[2] - a[2]*b[1],
+    a[3]*b[1] - a[0]*b[2] + a[1]*b[3] + a[2]*b[0],
+    a[3]*b[2] + a[0]*b[1] - a[1]*b[0] + a[2]*b[3],
+    a[3]*b[3] - a[0]*b[0] - a[1]*b[1] - a[2]*b[2],
+  ];
+}
+
+// 单位四元数插值（球面线性插值）。作用是让 20Hz 的姿态数据在 60Hz 屏幕上
+// 看起来是连续的 —— 直接跳变会明显"一格一格"。
+function slerp(a, b, t) {
+  let d = a[0]*b[0] + a[1]*b[1] + a[2]*b[2] + a[3]*b[3];
+  let bb = b;
+  // 四元数 q 和 -q 表示同一个旋转。点积为负说明走了"长路"，
+  // 取反后插值才会沿着短弧走，否则立方体会突然转一大圈。
+  if (d < 0) { d = -d; bb = b.map(v => -v); }
+  // 两个姿态几乎相同时 sin(θ) 趋近 0，公式会除零，改用线性插值近似
+  if (d > 0.9995) {
+    return qNorm([a[0] + (bb[0]-a[0])*t, a[1] + (bb[1]-a[1])*t,
+                  a[2] + (bb[2]-a[2])*t, a[3] + (bb[3]-a[3])*t]);
+  }
+  const th = Math.acos(d);           // 夹角
+  const s1 = Math.sin((1 - t) * th) / Math.sin(th);
+  const s2 = Math.sin(t * th) / Math.sin(th);
+  return [a[0]*s1 + bb[0]*s2, a[1]*s1 + bb[1]*s2,
+          a[2]*s1 + bb[2]*s2, a[3]*s1 + bb[3]*s2];
+}
+
+// 四元数 -> 3x3 旋转矩阵，行优先展开成长度 9 的数组：M[r*3 + c]
+function qToMat(q) {
+  const x = q[0], y = q[1], z = q[2], w = q[3];
+  const x2 = x + x, y2 = y + y, z2 = z + z;
+  const xx = x * x2, xy = x * y2, xz = x * z2;
+  const yy = y * y2, yz = y * z2, zz = z * z2;
+  const wx = w * x2, wy = w * y2, wz = w * z2;
+  return [
+    1 - (yy + zz), xy - wz,       xz + wy,
+    xy + wz,       1 - (xx + zz), yz - wx,
+    xz - wy,       yz + wx,       1 - (xx + yy),
+  ];
+}
+
+const matApply = (M, v) => [
+  M[0]*v[0] + M[1]*v[1] + M[2]*v[2],
+  M[3]*v[0] + M[4]*v[1] + M[5]*v[2],
+  M[6]*v[0] + M[7]*v[1] + M[8]*v[2],
+];
+
+// 四元数 -> [roll, pitch, yaw]（弧度），ZYX 顺序。
+// 必须和 detect_node.py 里的 _quat_to_euler 完全一致，否则数字和立方体会对不上。
+function eulerOf(q) {
+  const x = q[0], y = q[1], z = q[2], w = q[3];
+  const roll  = Math.atan2(2*(w*x + y*z), 1 - 2*(x*x + y*y));
+  const sinp  = Math.max(-1, Math.min(1, 2*(w*y - z*x)));
+  const pitch = Math.asin(sinp);
+  const yaw   = Math.atan2(2*(w*z + x*y), 1 - 2*(y*y + z*z));
+  return [roll, pitch, yaw];
+}
+
+// ==========================================================================
+// 立方体几何：8 个顶点 + 6 个面（顶点索引，顺序按外法线方向绕）
+// 半边长取 1，画多大完全由焦距决定，改这里不用改投影。
+// ==========================================================================
+const CUBE_V = [
+  [-1,-1,-1], [1,-1,-1], [1,1,-1], [-1,1,-1],   // z = -1 底面
+  [-1,-1, 1], [1,-1, 1], [1,1, 1], [-1,1, 1],   // z = +1 顶面
+];
+const CUBE_F = [
+  [0,1,2,3], [4,5,6,7],     // 底 / 顶
+  [0,1,5,4], [2,3,7,6],     // y = -1 / y = +1
+  [0,3,7,4], [1,2,6,5],     // x = -1 / x = +1
+];
+// 每个面的外法线（在本体坐标系里就是 ±某个轴）
+const CUBE_N = [
+  [0,0,-1], [0,0,1], [0,-1,0], [0,1,0], [-1,0,0], [1,0,0],
+];
+// 12 条棱，用来画线框
+const CUBE_E = [
+  [0,1],[1,2],[2,3],[3,0],   // 底面 4 条
+  [4,5],[5,6],[6,7],[7,4],   // 顶面 4 条
+  [0,4],[1,5],[2,6],[3,7],   // 4 条竖棱
+];
+
+// ==========================================================================
+// 姿态状态
+//
+// 三个四元数各司其职，混在一起是这类代码最容易出的 bug：
+//   qTarget —— 最新收上来的（imu 原始姿态，相对 ENU）
+//   qNow    —— 屏幕上正在显示的（朝 qTarget 平滑逼近）
+//   qZero   —— 用户按"置零"那一刻的姿态，作为显示基准
+// 显示用的是相对姿态 q_show = qZero⁻¹ ⊗ qNow。
+// ==========================================================================
+let qTarget = [0, 0, 0, 1];
+let qNow    = [0, 0, 0, 1];
+let qZero   = [0, 0, 0, 1];
+let imuOk   = false;      // 有没有在收 IMU
+let imuSeen = 0;          // 最后一次收到 IMU 的时刻（performance.now）
+
+function setImu(imu) {
+  if (!imu || !imu.q) return;
+  qTarget = qNorm(imu.q);
+  imuSeen = performance.now();
+  // 只在"离线 -> 在线"这一瞬间动 DOM。每条消息都改一次 innerText 的话，
+  // 100Hz 的更新会把主线程的样式重算拖成瓶颈（而这个页面还要解码 20fps 的 JPEG）。
+  if (!imuOk) {
+    imuOk = true;
+    elTag.textContent = 'IMU 在线';
+    elTag.className = 'tag on';
+  }
+}
+
+// ==========================================================================
+// 画一帧 3D
+//
+// 相机固定在世界里（不跟着立方体转），这是关键：只有固定视角才能看出
+// "立方体相对世界转了多少"。如果相机跟着转，立方体永远不动，就白画了。
+// 位置是东南偏上，标准等轴测视角。
+//
+// 为什么距离取 7.3 而不是贴着物体：
+//   透视投影下，越靠近相机的顶点被放大得越厉害。相机放得近，最近那个顶点
+//   （立方体半对角线 √3≈1.73）就会把画面撑爆 —— 要么顶点飞出面板被裁掉，
+//   要么为了不裁掉只能把焦距调小，结果立方体缩成一小团（两版都试过）。
+//   相机放在 7.3 处，既能用上大焦距把立方体填满面板，又不会溢出；
+//   副作用是透视变弱、接近正交投影，而这恰恰是看姿态想要的 —— 角度不失真。
+const CAM_EYE = [5.2, -5.2, 3.7];
+const CUBE_SCALE = 1.0;
+const AXIS_LEN = 1.55;
+const GRID_Z = -1.6;      // 地平参考网格的高度（比立方体底面略低）
+
+function draw3d() {
+  const W = cv3.clientWidth;
+  const H = cv3.clientHeight;
+  if (!W || !H) return;   // 还没布局出来，跳过这一帧
+
+  // 高分屏下按物理像素设缓冲区，否则线条发虚。上限取 2 是为了不浪费 GPU。
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  if (cv3.width !== Math.round(W * dpr) || cv3.height !== Math.round(H * dpr)) {
+    cv3.width  = Math.round(W * dpr);
+    cv3.height = Math.round(H * dpr);
+  }
+  // 之后全部用 CSS 像素坐标绘制，写起来和布局一致
+  ctx3.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx3.clearRect(0, 0, W, H);
+
+  // ---- 相机基向量（lookAt）----
+  const f = vnorm(vsub([0,0,0], CAM_EYE));        // 前：从相机指向原点
+  const r = vnorm(vcross(f, [0,0,1]));            // 右：前 × 世界 up
+  const u = vcross(r, f);                         // 上：右 × 前
+  // 焦距：按短边算，容器不是正方形时也不会溢出。
+  // 系数 1.75 是按"最坏情况刚好装下"反推的：相机距离 8.2、立方体半对角线 1.73，
+  // 最近顶点离相机 6.47，屏幕上最远的那个角半径 = focal × 1.73 / 6.47。
+  // 要让这个值 ≤ 短边的一半，focal 的上限就是 短边 × 1.92，取 1.75 留余量。
+  const focal = Math.min(W, H) * 1.75;
+  const cx = W / 2;
+  const cy = H / 2;
+
+  // 世界坐标 -> 屏幕像素。返回 [x, y, 深度]，深度用于排序和明暗。
+  function proj(p) {
+    const d = vsub(p, CAM_EYE);
+    const z = vdot(d, f);
+    if (z < 0.1) return null;                     // 跑到相机后面了
+    const s = focal / z;                          // 透视除法：越远越小
+    return [cx + vdot(d, r) * s, cy - vdot(d, u) * s, z];
+  }
+
+  // ---- 工具：画一条世界空间线段 ----
+  function seg(a, b, style, width, dash) {
+    const pa = proj(a), pb = proj(b);
+    if (!pa || !pb) return;
+    ctx3.setLineDash(dash || []);
+    ctx3.strokeStyle = style;
+    ctx3.lineWidth = width || 1;
+    ctx3.beginPath();
+    ctx3.moveTo(pa[0], pa[1]);
+    ctx3.lineTo(pb[0], pb[1]);
+    ctx3.stroke();
+    ctx3.setLineDash([]);
+  }
+
+  // ---- ① 地平网格：固定的世界参考，不随姿态转 ----
+  // 7x7 格，间距 0.4，范围 ±1.6。它让"倾斜"变得可见：
+  // 立方体歪了，网格还是平的，一眼就知道是传感器歪了而不是画面歪了。
+  const GS = 0.4, GN = 4;
+  for (let i = -GN; i <= GN; i++) {
+    const t = i * GS;
+    const lite = i === 0 ? 'rgba(120,165,210,.30)' : 'rgba(120,165,210,.15)';
+    seg([-GN*GS, t, GRID_Z], [GN*GS, t, GRID_Z], lite, 1);
+    seg([t, -GN*GS, GRID_Z], [t, GN*GS, GRID_Z], lite, 1);
+  }
+
+  // ---- ② 世界坐标轴（穿过原点，被立方体盖住中段）----
+  // 用 ENU：X=东（红）/ Y=北（绿）/ Z=天（蓝）
+  // 注意这里必须写具体的色值，不能写 var(--ax-x)：
+  // canvas 的 strokeStyle 只认合法的颜色字符串，遇到 "var(...)" 会静默忽略，
+  // 结果就是三条轴全都用上一个颜色画出来，还很难查。
+  const AXES = [
+    { v: [1,0,0], c: '#ff6b7a', name: 'X' },
+    { v: [0,1,0], c: '#3ddc84', name: 'Y' },
+    { v: [0,0,1], c: '#4cc2ff', name: 'Z' },
+  ];
+  for (const ax of AXES) {
+    seg(vmul(ax.v, -AXIS_LEN), vmul(ax.v, AXIS_LEN), ax.c, 1, [3, 3]);
+  }
+
+  // ---- ③ 旋转矩阵：把本体坐标搬到世界坐标 ----
+  // 显示的是相对零位的姿态，所以先做 qZero⁻¹ 再乘 qNow。
+  const qShow = qMul(qConj(qZero), qNow);
+  const M = qToMat(qShow);
+
+  const verts = CUBE_V.map(v => vmul(matApply(M, v), CUBE_SCALE));   // 顶点（世界）
+  const pv    = verts.map(proj);
+  if (pv.some(p => !p)) return;   // 有顶点跑到相机后面（正常不会发生），整帧跳过
+
+  // ---- ④ 面：按平均深度从远到近排序后绘制 ----
+  // 半透明填充而不是实心，是为了让内部的世界轴和背面的棱也看得见 ——
+  // 一个玻璃盒子比一个实心方块能提供更多朝向信息。
+  const LIGHT = vnorm([0.35, 0.55, 0.76]);   // 固定光源：上方偏北，转起来明暗会变
+  const faces = CUBE_F.map((idx, i) => {
+    const n = matApply(M, CUBE_N[i]);                     // 世界空间法线
+    let c = [0,0,0];
+    for (const j of idx) c = vadd(c, verts[j]);
+    c = vmul(c, 1 / idx.length);                          // 面中心
+    const depth = idx.reduce((s, j) => s + pv[j][2], 0) / idx.length;
+    const facing = vdot(n, vnorm(vsub(CAM_EYE, c))) > 0;  // 这个面朝不朝相机
+    return { idx, n, depth, facing };
+  });
+  faces.sort((a, b) => b.depth - a.depth);                // 深度大的（远的）先画
+
+  for (const fc of faces) {
+    // 朗伯光照的简化版：法线和光线的夹角决定亮度。
+    // 背面（背对光源）保底 30% 亮度，不然在暗背景上会糊成一团。
+    // 亮度跨度（16% ~ 68%）是特意拉大的：三个可见面之间必须有明显明暗差，
+    // 否则立方体转到某些角度时会看成一个平面多边形，认不出是立体。
+    const lum = 0.30 + 0.70 * Math.max(0, vdot(fc.n, LIGHT));
+    // 朝向相机的面给 0.34 的不透明度，背面只有 0.08 —— 玻璃盒子才有体积感
+    const alpha = fc.facing ? 0.34 : 0.08;
+
+    ctx3.beginPath();
+    ctx3.moveTo(pv[fc.idx[0]][0], pv[fc.idx[0]][1]);
+    for (let k = 1; k < fc.idx.length; k++) {
+      ctx3.lineTo(pv[fc.idx[k]][0], pv[fc.idx[k]][1]);
+    }
+    ctx3.closePath();
+    ctx3.fillStyle = `hsla(198, 76%, ${Math.round(16 + 52 * lum)}%, ${alpha})`;
+    ctx3.fill();
+  }
+
+  // ---- ⑤ 棱：按深度调亮度 ----
+  // 近处的棱更亮，远处的更暗，不需要真的算雾化也能有纵深感。
+  for (const [i, j] of CUBE_E) {
+    const d = (pv[i][2] + pv[j][2]) / 2;                  // 这条棱的平均深度
+    // 相机距离约 4.1，物体半对角线 1.73，所以深度大致落在 2.9 ~ 5.9
+    const t = Math.max(0, Math.min(1, (5.9 - d) / 2.6));
+    const a = 0.22 + 0.70 * t;
+    ctx3.strokeStyle = imuOk
+      ? `rgba(126,226,255,${a.toFixed(2)})`   // 在线：亮青
+      : `rgba(140,152,165,${(a * 0.7).toFixed(2)})`;  // 离线：灰
+    ctx3.lineWidth = 1.6;
+    ctx3.beginPath();
+    ctx3.moveTo(pv[i][0], pv[i][1]);
+    ctx3.lineTo(pv[j][0], pv[j][1]);
+    ctx3.stroke();
+  }
+
+  // ---- ⑥ 轴标签：贴在正半轴末端 ----
+  ctx3.font = '600 11px -apple-system, "Segoe UI", sans-serif';
+  ctx3.textAlign = 'center';
+  ctx3.textBaseline = 'middle';
+  for (const ax of AXES) {
+    const p = proj(vmul(ax.v, AXIS_LEN * 1.08));
+    if (!p) continue;
+    ctx3.fillStyle = ax.c;
+    ctx3.fillText(ax.name, p[0], p[1]);
+  }
+}
+
+// ==========================================================================
+// 姿态读数：用显示中的 qNow 算，保证数字和立方体同步（哪怕差一帧也不影响观感）
+// ==========================================================================
+function updateReadout() {
+  const qShow = qMul(qConj(qZero), qNow);
+  const [roll, pitch, yaw] = eulerOf(qShow).map(v => v * 180 / Math.PI);
+  // 带符号显示，正负号本身是有信息量的（往哪边歪）
+  const fmt = (v) => (v >= 0 ? '+' : '') + v.toFixed(1) + '°';
+  elR.textContent = fmt(roll);
+  elP.textContent = fmt(pitch);
+  elY_w.textContent = fmt(yaw);
+}
+
+// ==========================================================================
+// 渲染主循环
+//
+// 为什么要独立于 WebSocket 的 rAF 循环：
+//   数据是 20Hz 来的，屏幕是 60Hz 刷的。如果"收到数据才画"，立方体就会
+//   一格一格跳。这里每帧把 qNow 往 qTarget 挪一点，视觉上是连续的。
+// ==========================================================================
+let prevTs = 0;
+function tick(ts) {
+  // dt 夹在 100ms 以内：切到后台标签页再回来时 dt 会是好几秒，
+  // 那一帧的插值系数会变成 1，姿态直接"瞬移"。
+  const dt = prevTs ? Math.min(0.1, (ts - prevTs) / 1000) : 0.016;
+  prevTs = ts;
+
+  // 一阶低通：时间常数 50ms。既有平滑效果，又不会明显滞后于真实姿态
+  // （滞后太多的话，晃动传感器时立方体会跟不上，像在水里）。
+  const k = 1 - Math.exp(-dt / 0.05);
+  qNow = slerp(qNow, qTarget, k);
+
+  // 超过 800ms 没收到新姿态就判定离线：IMU 是 100Hz，
+  // 正常间隔 10ms，800ms 已经是 80 个周期没来，肯定是断了。
+  if (imuOk && performance.now() - imuSeen > 800) {
+    imuOk = false;
+    elTag.textContent = 'IMU 离线';
+    elTag.className = 'tag bad';
+  }
+
+  draw3d();
+  updateReadout();
+  requestAnimationFrame(tick);
+}
+
+// ---- 置零 / 复位 ----
+// 用 qTarget 而不是 qNow：用户点下去的那一刻，想要的是"我现在的真实姿态"，
+// 而 qNow 还在追赶途中，会差个一两度。
+document.getElementById('btnZero').onclick = () => { qZero = qTarget.slice(); };
+document.getElementById('btnReset').onclick = () => { qZero = [0, 0, 0, 1]; };
 
 // ==========================================================================
 // 建立 WebSocket 连接（断开后自动重连）
@@ -253,6 +728,17 @@ function connect() {
   ws.onerror = () => ws.close();   // 出错统一走 close 分支，避免重复处理
 
   ws.onmessage = async (ev) => {
+    // ---- 文本帧：只有姿态，没有图 ----
+    // 这种帧只在"没有图像"时才会来（摄像头没接/断了），
+    // 放在防重入检查之前，这样即使正在解码 JPEG，姿态也不会被卡住。
+    if (typeof ev.data === 'string') {
+      try {
+        const m = JSON.parse(ev.data);
+        if (m.imu) setImu(m.imu);
+      } catch (e) { /* 半条消息，忽略 */ }
+      return;
+    }
+
     // ---- 防重入 ----
     // createImageBitmap 是异步的（几十毫秒）。如果上一帧还没解码完就来新帧，
     // 直接丢掉新的 —— 宁可少显示一帧，也不能让解码任务排队堆积。
@@ -289,7 +775,8 @@ function connect() {
   };
 }
 
-connect();   // 页面加载即开始连接
+connect();              // 页面加载即开始连接
+requestAnimationFrame(tick);   // 3D 视图独立于网络，即使没连接也能看到空盒子
 </script>
 </body>
 </html>

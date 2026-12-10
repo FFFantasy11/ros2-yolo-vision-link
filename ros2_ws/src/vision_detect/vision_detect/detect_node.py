@@ -7,7 +7,33 @@
     Pi（cam_node）──DDS/网线──► 【本节点】──WebSocket──► 浏览器
         采集+压缩              解压+推理+推流            画框+显示
 
+    Pi（imu_node）──/imu/data_raw──► madgwick ──/imu/data──► 【本节点】──► 浏览器 3D 立方体
+
 它是唯一"看得懂画面"的环节。前面只负责搬运，后面只负责显示。
+IMU 那一路只做"转发 + 换单位"（四元数 -> 欧拉角），姿态解算在 madgwick 里完成。
+
+【为什么姿态要挤进图像的消息里，而不是自己开一条通道】
+
+    网页要同时显示"画面里的东西"和"机器人的姿态"，两者必须对得上时刻。
+    如果各走一条通道，网络一抖动，立方体的姿态就会比画面快或慢半拍，
+    调试时会误判成"姿态解算有问题"。
+    所以主路径是：图像的 header 里带一份当前姿态，天然同帧。
+    另有一条纯文本的姿态消息只做兜底 —— 摄像头没接/断了的时候立方体还能动，
+    否则页面一片黑 + 立方体僵住，很难判断到底是哪一个坏了。
+
+============================================================================
+【IMU 数据的来源与坐标系】
+
+    订阅的是 /imu/data（madgwick 融合后的姿态），不是 /imu/data_raw。
+    后者只有角速度和加速度，没有姿态；拿它当姿态用只会得到一条乱跳的曲线。
+
+    frame_id = imu_link，world frame = ENU（东-北-天，madgwick 的 world_frame:=enu）。
+    也就是说四元数描述的是"传感器本体相对东北天"的旋转：
+    IMU 平放时 z 轴朝天，四元数接近单位。传感器倒着装就会显示成倒的 —— 这不是 bug，
+    前端因此提供了"置零"按钮，安装好之后按一下，以当前方向作为零位。
+
+    yaw 没有绝对参考：MPU6050 是六轴、没有磁力计，偏航角靠陀螺积分，
+    会随时间缓慢漂移。roll/pitch 被重力约束住，是可信的。
 
 ============================================================================
 【为什么这个节点是 Python（其余节点是 C++）】
@@ -39,12 +65,17 @@
     所以用「单一 worker 更新共享槽 + 所有客户端读同一份」的广播模型：
     开 1 个网页和开 10 个网页，CPU 占用几乎一样。
 
-【消息格式（二进制，一帧一条）】
+【消息格式（二进制，一帧一条 + 一种纯文本帧）】
 
-    [4 字节 uint32 小端 = header 长度 N][N 字节 UTF-8 JSON][JPEG 字节]
-    header 里带 w/h 和检测框坐标（原图像素坐标），前端按同一帧画框，
-    因此框和画面在物理上不可能错位 —— 这是选这个协议的唯一理由。
-    如果用两条独立通道（一条发图、一条发框），网络抖动就会让框画在上一帧的位置上。
+    ① 二进制帧（图像）：
+       [4 字节 uint32 小端 = header 长度 N][N 字节 UTF-8 JSON][JPEG 字节]
+       header 里带 w/h、检测框坐标、以及 imu 姿态（若有）。
+       前端按同一帧画框，因此框和画面在物理上不可能错位 —— 这是选这个协议的唯一理由。
+       如果用两条独立通道（一条发图、一条发框），网络抖动就会让框画在上一帧的位置上。
+
+    ② 文本帧（只有姿态，没有图）：
+       {"imu": {q:[x,y,z,w], rpy:[deg,deg,deg], age:ms}}
+       只在"没有新图像"时发（摄像头没接、断了、或 Pi 停机），约 30Hz。
 
 【用法】
 
@@ -56,6 +87,7 @@
 # ---------- 标准库 ----------
 import asyncio      # WebSocket 端点的异步循环、sleep
 import json         # header 序列化
+import math         # 四元数 -> 欧拉角（atan2 / asin）
 import os           # 路径拼接、取文件大小
 import struct       # struct.pack('<I', n)：把长度打成 4 字节小端
 import threading    # worker 线程
@@ -71,7 +103,7 @@ from fastapi.responses import FileResponse                  # 直接返回 HTML 
 from rclpy.node import Node                                 # 节点基类
 from rclpy.parameter import Parameter                       # 用来声明"空整数数组"参数
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
-from sensor_msgs.msg import CompressedImage                 # 与 Pi 端发布的消息类型一致
+from sensor_msgs.msg import CompressedImage, Imu             # 与 Pi 端发布的消息类型一致
 
 
 # ============================================================================
@@ -98,6 +130,20 @@ class FrameSource(Node):
             CompressedImage, self.topic, self._on_img, qos
         )
 
+        # ---- IMU 姿态订阅（给网页上的 3D 立方体用） ----
+        # 同一个 qos 对象可以复用：depth=1 对 100Hz 的 IMU 也合适 ——
+        # 姿态是"最新值才有意义"的数据，攒着旧姿态没有价值。
+        # BEST_EFFORT 订阅能兼容 RELIABLE 发布端，反过来不行，所以这里从宽选。
+        self.imu_q = None       # 最新四元数 (x, y, z, w)，None = 还没收到
+        self.imu_t = 0.0        # 收到时刻（monotonic 秒），用来算数据有多旧
+        self.n_imu = 0          # 累计收到的姿态消息数
+        self.imu_sub = None
+        self.t_proc = 0.0       # 上一次成功处理图像的时刻，判断"图像是不是断了"
+        if self.use_imu:
+            self.imu_sub = self.create_subscription(
+                Imu, self.imu_topic, self._on_imu, qos
+            )
+
         # ---- 加载模型 ----
         # torch 的线程数必须在加载模型之前设，否则不生效（模型内部的线程池已经建好了）
         import torch
@@ -123,6 +169,10 @@ class FrameSource(Node):
         """所有可调项都是 ROS 参数，改 config/detect.yaml 即可，不用改代码。"""
         gp = self.declare_parameter   # 起个别名，下面一行一个参数不至于太长
         self.topic = gp('topic', '/image_raw/compressed').value
+        # IMU 姿态：默认订阅融合后的话题（madgwick 的输出）。
+        # 有人只想要画面时可以把 use_imu 设成 false，它就不再建这个订阅。
+        self.use_imu = gp('use_imu', True).value
+        self.imu_topic = gp('imu_topic', '/imu/data').value
         # expanduser：把 "~/yolov8n.pt" 展开成 "/home/xxx/yolov8n.pt"。
         # ROS 参数里写 ~ 不会被 shell 展开，必须自己处理。
         self.model_path = os.path.expanduser(gp('model', '~/yolov8n.pt').value)
@@ -158,6 +208,71 @@ class FrameSource(Node):
         # 把 sec + nanosec 合成浮点秒，和 time.time() 同一尺度，方便相减算延迟
         self.stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
         self.n_recv += 1
+
+    def _on_imu(self, msg):
+        """姿态回调 —— 100Hz，所以只存四元数，欧拉角留到打包时再算。
+
+        为什么不在这里就算好欧拉角：
+          process() 每帧只调用一次（20Hz），而这里 100Hz。
+          存元组 + 存时间戳一共两次赋值，比算三次 atan2 便宜得多，
+          也不会让 100Hz 的回调去抢 worker 线程的时间。
+        """
+        q = msg.orientation
+        # 融合节点刚启动、还没被重力修正过的头几帧，四元数是全零。
+        # 全零不是合法姿态（模长 0），拿去算欧拉角会得到一堆 NaN。
+        if q.w == 0.0 and q.x == 0.0 and q.y == 0.0 and q.z == 0.0:
+            return
+        # 元组赋值在 CPython 里是原子的（GIL 保证），worker 线程读到的一定是
+        # 完整的三个数，不会读到"一半新一半旧"。
+        self.imu_q = (q.x, q.y, q.z, q.w)
+        self.imu_t = time.monotonic()
+        self.n_imu += 1
+
+    @staticmethod
+    def _quat_to_euler(qx, qy, qz, qw):
+        """四元数 -> [roll, pitch, yaw]，单位度。
+
+        顺序是 ZYX（航空惯用的 roll-pitch-yaw）：先绕本体 X 滚转，
+        再绕 Y 俯仰，最后绕 Z 偏航。这不是唯一约定，前端必须用同一套，
+        否则数字和立方体的朝向会对不上。
+        """
+        # roll：绕 X 轴
+        sinr = 2.0 * (qw * qx + qy * qz)
+        cosr = 1.0 - 2.0 * (qx * qx + qy * qy)
+        roll = math.atan2(sinr, cosr)
+
+        # pitch：绕 Y 轴。asin 的定义域是 [-1, 1]，浮点误差可能算出 1.0000000002，
+        # 不夹一下会抛 ValueError，整个节点直接挂掉。
+        sinp = max(-1.0, min(1.0, 2.0 * (qw * qy - qz * qx)))
+        pitch = math.asin(sinp)
+
+        # yaw：绕 Z 轴
+        siny = 2.0 * (qw * qz + qx * qy)
+        cosy = 1.0 - 2.0 * (qy * qy + qz * qz)
+        yaw = math.atan2(siny, cosy)
+
+        return [round(math.degrees(v), 2) for v in (roll, pitch, yaw)]
+
+    def imu_payload(self):
+        """打包成前端直接用的小对象；没数据或数据太旧时返回 None。
+
+        "太旧"的判据是 1 秒：IMU 是 100Hz，正常情况下间隔 10ms。
+        如果 1 秒都没收到，说明 Pi 掉线或 madgwick 挂了，
+        这时候继续把最后一个姿态推给前端，会让人以为传感器还在工作。
+        """
+        if self.imu_q is None:
+            return None
+        age_ms = (time.monotonic() - self.imu_t) * 1000.0
+        if age_ms > 1000.0:
+            return None
+        qx, qy, qz, qw = self.imu_q
+        return {
+            # 保留 5 位小数：四元数精度已经远超 MPU6050 的实际噪声（约 0.1°），
+            # 多写几位只增加 JSON 体积。
+            'q': [round(qx, 5), round(qy, 5), round(qz, 5), round(qw, 5)],
+            'rpy': self._quat_to_euler(qx, qy, qz, qw),
+            'age': round(age_ms, 1),
+        }
 
     def process(self):
         """取最新帧推理一次。返回 (jpeg_bytes, header_dict) 或 None。"""
@@ -233,6 +348,14 @@ class FrameSource(Node):
             'lat_ms': round((time.time() - stamp) * 1000.0, 1),
             'n': self.n_recv,            # 累计收帧数，前端没用，调试时看
         }
+        # 姿态和这一帧一起发出去 —— 前端因此不需要自己做时钟对齐。
+        # 没有 IMU 时这个键就不出现，前端按"IMU 不可用"处理（立方体变灰）。
+        imu = self.imu_payload()
+        if imu is not None:
+            header['imu'] = imu
+        # 记一下"图像是活的"。worker 用它决定要不要启用文本帧兜底 ——
+        # 图像正常时不发文本帧，省带宽也省前端主线程。
+        self.t_proc = time.monotonic()
         return buf.tobytes(), header
 
 
@@ -251,6 +374,8 @@ class Hub:
         self.jpeg = None      # 最新一帧的 JPEG 字节
         self.header = b''     # 最新一帧的 header（已序列化成 UTF-8 bytes）
         self.ver = 0          # 版本号，每写一次 +1；客户端靠它判断"有没有新帧"
+        self.imu_msg = None   # 只有姿态的那条文本消息（摄像头没数据时用）
+        self.imu_ver = 0      # 姿态版本号，和图像版本号分开数
 
     def put(self, jpeg, header):
         # 顺序很重要：先写 header 和 jpeg，最后才递增 ver。
@@ -258,6 +383,11 @@ class Hub:
         self.header = json.dumps(header, ensure_ascii=False).encode('utf-8')
         self.jpeg = jpeg
         self.ver += 1
+
+    def put_imu(self, imu):
+        """单独更新姿态。json.dumps 返回 str，WebSocket 文本帧正好收 str。"""
+        self.imu_msg = json.dumps({'imu': imu}, ensure_ascii=False)
+        self.imu_ver += 1
 
     def pack(self):
         """按协议拼成一条二进制消息：[4B 长度][header][jpeg]"""
@@ -298,19 +428,26 @@ def build_app(src, hub, page):
     @app.get('/health')
     def health():
         """健康检查：脚本和监控靠它判断"服务活着 + 有没有在收帧"。
-        frames 不涨 = Pi 那边没发；frames 涨但页面黑 = 浏览器侧问题。"""
-        return {'ok': True, 'frames': src.n_recv, 'ver': hub.ver}
+        frames 不涨 = Pi 那边没发；frames 涨但页面黑 = 浏览器侧问题。
+        imu 不涨 = madgwick 没起或 /imu/data 被 whitelist 过滤掉了。"""
+        return {'ok': True, 'frames': src.n_recv, 'ver': hub.ver, 'imu': src.n_imu}
 
     @app.websocket('/ws')
     async def ws_endpoint(ws: WebSocket):
         await ws.accept()   # 完成 WebSocket 握手的最后一步
         last = -1           # 这个客户端上次发出去的版本号，-1 保证第一轮必发
+        last_imu = -1       # 姿态版本号，单独记
         try:
             while True:
                 # 有新帧才发。ver != last 说明 Hub 被 worker 更新过。
                 if hub.ver != last and hub.jpeg is not None:
                     last = hub.ver
                     await ws.send_bytes(hub.pack())   # 一次调用发完整条消息，不分片
+                # 只有在"没有新图像"时才会走到这里（worker 那边保证二者互斥），
+                # 所以正常人看视频时这里不会额外发东西，不占带宽。
+                if hub.imu_ver != last_imu and hub.imu_msg is not None:
+                    last_imu = hub.imu_ver
+                    await ws.send_text(hub.imu_msg)
                 # 8ms 轮询：比 20fps 的帧间隔（50ms）短一个数量级，
                 # 新增延迟上限 8ms，换来推流线程几乎不占 CPU（对比忙等）。
                 await asyncio.sleep(0.008)
@@ -337,6 +474,7 @@ def main(args=None):
 
     # ---- 第二条线：worker 线程 ----
     def worker():
+        imu_push_t = 0.0   # 上次单独推姿态的时刻
         while rclpy.ok():
             try:
                 # spin_once 处理一次待处理回调（就是 _on_img），最多等 20ms。
@@ -346,11 +484,32 @@ def main(args=None):
             except Exception:
                 break   # 常见原因是 rclpy 正在关闭，此时退出线程即可
             out = src.process()   # 有帧就推理，没帧返回 None
+            now = time.monotonic()
             if out:
                 hub.put(*out)     # 写进共享槽，所有 WebSocket 客户端自动看到
+            elif now - src.t_proc > 0.5 and now - imu_push_t >= 0.033:
+                # 图像已经断了半秒以上（摄像头没接 / Pi 掉线 / 只跑 IMU），
+                # 这时才启用文本帧单独推姿态。
+                #
+                # 为什么门槛是 0.5 秒而不是"这一轮没图像"：
+                #   图像是 20fps，两帧之间本来就有 50ms 空档，worker 每轮都会
+                #   走到这里。按"本轮没图像"判断的话，会变成 30Hz 文本帧和
+                #   20Hz 图像帧交替发送 —— 数据没错，但纯属浪费。
+                #   0.5 秒能排除正常抖动，又足够快地接管。
+                #
+                # 不推的话立方体会僵在最后一个姿态，看上去像 IMU 也坏了 ——
+                # 而实际上画面和姿态是两个独立的故障点，得能分开诊断。
+                imu = src.imu_payload()
+                if imu is not None:
+                    hub.put_imu(imu)
+                    imu_push_t = now
 
     # daemon=True：主线程退出时这个线程跟着结束，不会挂住进程
     threading.Thread(target=worker, daemon=True).start()
+    if src.use_imu:
+        src.get_logger().info(f'姿态来源 {src.imu_topic}（网页 3D 立方体用）')
+    else:
+        src.get_logger().warn('use_imu=false：网页 3D 视图会一直显示"无 IMU"')
     src.get_logger().info(f'网页服务已启动：http://{src.bind}:{src.port}')
 
     # ---- 第三条线：主线程跑 uvicorn ----
