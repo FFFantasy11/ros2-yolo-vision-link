@@ -1,0 +1,66 @@
+# ============================================================================
+# 树莓派端 IMU 采集节点：用户级 systemd 服务单元
+#
+# 这是模板文件（.in 后缀），不能直接拷进 systemd 目录使用：
+#   @HOME@ 由 scripts/pi/install_service.sh 在安装时替换成实际家目录。
+#
+# 与 vision-cam.service.in 同构，只有下面两处必须不同的地方：
+#   1) 没有 /dev 设备文件可判断，改成探测 I2C 上的 WHO_AM_I 寄存器
+#   2) 采样是纯软件定时（100 Hz），对调度更敏感，故重启间隔给得宽一些
+# ============================================================================
+
+[Unit]
+Description=vision_imu - 树莓派 MPU6050 采集节点（I2C -> sensor_msgs/Imu）
+Documentation=file://@HOME@/vision_project/README.md
+
+# 打开 /dev/i2c-1 需要用户在 i2c 或 dialout 组。
+# 这两个组在安装时已经加好，这里只作一个显式的存在性声明：
+# 设备节点不存在（驱动没加载）时直接跳过，不计重启次数。
+ConditionPathExists=/dev/i2c-1
+
+# MPU6050 是本地 I2C 器件，本身不依赖网络；
+# 但 DDS 需要有线口已 up 且拿到地址，否则 Fast DDS 会挑 wlan0 发布。
+After=network-online.target
+Wants=network-online.target
+
+# 限流必须写在 [Unit] 段（systemd 229 起的位置）。
+#   写在 [Service] 段会被静默忽略：journal 里只有一行
+#   "Unknown key name 'StartLimitIntervalSec' in section 'Service', ignoring"，
+#   而 300 秒窗口根本不存在，实际退化成 systemd 默认的 10 秒窗口 —— 远达不到限流目的。
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+WorkingDirectory=@HOME@/vision_project/ros2_ws
+
+# 强制 DDS 走有线口，与 vision-cam 用同一份 profile，
+# 保证两个节点在同一条传输通道上，避免一个走 WiFi 一个走网线。
+Environment=FASTRTPS_DEFAULT_PROFILES_FILE=@HOME@/vision_project/config/wire.xml
+Environment=ROS_DOMAIN_ID=0
+
+# 为什么不用 ConditionPathExists 判断模块在不在：
+#   MPU6050 没有对应的 /dev 节点（I2C 是总线设备，不做字符设备暴露），
+#   所以只能读寄存器确认。WHO_AM_I(0x75) 固定返回 0x68 才算真的应答。
+#
+# 启动前最多等 60 秒（30 次 × 2 秒）：
+#   开机时 I2C 驱动加载与模块上电有先后，直接启动可能读到 NAK 而失败。
+#   等待期间模块一直不应答也不用慌，循环结束后 imu_node 会自己报
+#   "WHO_AM_I 无应答" 并退出，再由下面的 Restart 策略兜底。
+#
+# exec 的作用同 vision-cam：让 imu_node 替换 bash 成为主进程，
+# 否则 systemctl stop 只杀 bash，会留下占着 I2C 的孤儿进程。
+ExecStart=/bin/bash -c 'for i in $(seq 1 30); do [ "$(i2cget -y 1 0x68 0x75 2>/dev/null)" = "0x68" ] && break; sleep 2; done; source /opt/ros/jazzy/setup.bash && source @HOME@/vision_project/ros2_ws/install/setup.bash && exec @HOME@/vision_project/ros2_ws/install/vision_imu/lib/vision_imu/imu_node --ros-args --params-file @HOME@/vision_project/ros2_ws/install/vision_imu/share/vision_imu/config/imu.yaml'
+
+# 注意这里和 vision-cam 的差别：
+#   打断传感器（拔线、模块松了）是可恢复的，所以仍然 always 重启；
+#   但每次失败已经内含 60 秒的等待，再叠加 RestartSec=10，
+#   实际重试节奏是分钟级，不会像原先的 vision-cam 那样 60 秒内刷 24 次。
+Restart=always
+RestartSec=10
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

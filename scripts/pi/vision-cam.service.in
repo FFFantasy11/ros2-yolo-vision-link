@@ -29,6 +29,13 @@ ConditionPathExists=/dev/video0
 After=network-online.target
 Wants=network-online.target
 
+# 限流必须写在 [Unit] 段（systemd 229 起的位置）。
+#   写在 [Service] 段会被静默忽略：journal 里只有一行
+#   "Unknown key name 'StartLimitIntervalSec' in section 'Service', ignoring"，
+#   60 秒窗口实际退化成 systemd 默认的 10 秒窗口 —— 等于限流没生效。
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
 [Service]
 # simple：ExecStart 启动的进程就是主进程，不用额外通知
 Type=simple
@@ -51,10 +58,6 @@ ExecStart=/bin/bash -c 'source /opt/ros/jazzy/setup.bash && source @HOME@/vision
 # always：正常退出也重启，这样「拔插摄像头后自动恢复」。
 Restart=always
 RestartSec=3
-# 限流：60 秒内重启超过 5 次就判定为持续故障，停止重启。
-# 没有这组限制，反复失败会把 journal 刷爆、把 CPU 占满。
-StartLimitIntervalSec=60
-StartLimitBurst=5
 
 # 日志交给 journald：journalctl --user -u vision-cam -f 看实时输出
 StandardOutput=journal

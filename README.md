@@ -222,6 +222,30 @@ PI_HOST=pi@192.168.10.2 HOST_HOST=me@192.168.1.20 \
 bash scripts/pi/install_service.sh
 ```
 
+这一条会同时装两个服务，都登记开机自启：
+
+| 服务 | 管什么 | 重启策略 |
+|---|---|---|
+| `vision-cam` | 摄像头采集 | `always` / 3 s，60 s 内最多 5 次 |
+| `vision-imu` | MPU6050 采集 | `always` / 10 s，300 s 内最多 3 次 |
+
+两者都用 `ConditionPathExists` 做启动前置判断，条件不满足时 systemd 直接跳过、
+**不计重启次数**，所以不会出现「没插设备却反复拉起」的空转。
+
+`vision-imu` 额外做一步：启动前读 `WHO_AM_I`（寄存器 `0x75`）确认模块真的应答，
+最多等 60 秒。这样开机时「I2C 驱动先加载、模块后上电」的先后顺序不会导致启动失败。
+
+日志一律走 journald：
+
+```bash
+journalctl --user -u vision-cam -f
+journalctl --user -u vision-imu  -f
+```
+
+> 限流参数 `StartLimitIntervalSec` / `StartLimitBurst` 必须写在 **`[Unit]` 段**。
+> 写在 `[Service]` 段会被 systemd 静默忽略，日志里只留一行
+> `Unknown key name ... ignoring`，实际退化成默认的 10 秒窗口。这个坑踩过一次。
+
 **主机**——在桌面生成"启动 / 停止"两个双击图标：
 
 ```bash
