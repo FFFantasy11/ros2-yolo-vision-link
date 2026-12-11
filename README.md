@@ -2,9 +2,9 @@
 
 # 树莓派 5 × ROS 2 × YOLOv8 实时视觉链路
 
-**USB 摄像头 → 树莓派采集 → 千兆 DDS → 主机推理 → 浏览器显示**
+**USB 摄像头 + I2C 陀螺仪 → 树莓派采集 → 千兆 DDS → 主机推理与融合 → 浏览器显示**
 
-端到端 18~24 ms ｜ 稳定 20 fps ｜ 零队列积压 ｜ 浏览器零插件
+采集到出包 28.7 ms ｜ 图像 20 fps + IMU 100 Hz ｜ 零队列积压 ｜ 浏览器零插件
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![ROS 2](https://img.shields.io/badge/ROS_2-Jazzy-22314E)
@@ -30,11 +30,12 @@
 | 指标 | 实测值 |
 |---|---|
 | 视频流 | 640×480 @ 20 fps，YUYV 直采，JPEG 质量 80 |
-| 网络带宽 | 约 6~7 Mbps（每帧约 40 KB） |
-| 链路延迟 | 网线直连 p50 **< 1 ms**，p95 < 5 ms |
-| 推理耗时 | YOLOv8n，CPU 8 线程，14~21 ms / 帧 |
-| 端到端延迟 | **18~24 ms**（采集 → 浏览器上屏） |
-| 树莓派占用 | 单进程 22.9 MB 常驻，启动 < 0.2 s |
+| 姿态流 | MPU6050 @ 100 Hz，频率抖动 0.30 ms；主机端融合成四元数 |
+| 网络带宽 | 约 6.2 Mbps（图像每帧约 38 KB，IMU 可忽略） |
+| 链路延迟 | 网线直连 RTT p50 **0.16 ms**，max 0.21 ms，0 丢包 |
+| 推理耗时 | YOLOv8n，CPU 8 线程，p50 18.4 ms / p95 24.1 ms |
+| 采集 → 出包 | p50 **28.7 ms**，p95 34.3 ms（浏览器上屏再加 5~8 ms） |
+| 树莓派占用 | 采集 0.17 核 / 22.9 MB 常驻；IMU 另占 1.5% 核 |
 
 ![实时检测画面](docs/images/screenshot.jpg)
 
@@ -43,7 +44,8 @@
 
 ## 架构
 
-四个 ROS 2 节点（视频链路三个，加一个可选的 IMU 采集），靠话题交接，彼此不需要认识对方：
+四个 ROS 2 节点：**采集两个**（`vision_cam` / `vision_imu`，都在树莓派）、
+**主机两个**（`vision_detect` / `vision_probe`）。节点之间只靠话题交接，彼此不需要认识对方：
 
 ![节点协作](docs/images/node-graph.svg)
 
@@ -54,8 +56,9 @@
 | `vision_probe` | 主机 | **C++** | 只订阅不推理，测帧率/带宽/帧间隔分位/延迟，排障用 |
 | `vision_imu` | 树莓派 5 | **C++** | I2C 读 MPU6050 原始六轴 → 发布 `/imu/data_raw`；姿态在主机端融合 |
 
-> 上面的架构图只画了视频链路。IMU 是可选外设，接入后与 `vision_cam` 并行，
-> 两条流互不依赖（详见下方「IMU 姿态（可选）」）。
+> 图中两条链路互不依赖：视频走 USB、IMU 走 I2C，各有自己的节点与话题，各自开机自启。
+> **唯一的汇合点是 `vision_detect`** —— 它把姿态塞进每一帧的 header，所以画面和立方体
+> 天然同一时刻。任一设备掉线只影响自己那一路，这也是排查时先看「哪条流断了」的原因。
 
 **为什么推理是 Python**：OpenCV 4.6 的 DNN 模块加载 YOLOv8 会在检测头 `Add` 节点
 断言失败，onnxsim 融合后 `forward()` 又报形状错误；onnxruntime 的 C++ 头文件拿不到。
@@ -73,7 +76,7 @@ vision_project/
 ├── ros2_ws/                      ROS 2 工作空间（节点源码唯一出处）
 │   └── src/
 │       ├── vision_cam/           [C++ / ament_cmake] 树莓派采集节点
-│       ├── vision_detect/        [Python / ament_python] 推理 + 网页服务
+│       ├── vision_detect/        [Python / ament_python] 推理 + 网页服务（含 web/index.html）
 │       ├── vision_probe/         [C++ / ament_cmake] 链路探针
 │       └── vision_imu/           [C++ / ament_cmake] 树莓派 MPU6050 采集（可选）
 ├── scripts/
@@ -82,7 +85,7 @@ vision_project/
 │   ├── pi/                       systemd 单元、安装自启、启停、摄像头自检
 │   ├── host/                     启动/停止/状态、桌面快捷方式、下载权重
 │   ├── setup/                    环境自检（主机 / 树莓派）、按 MAC 找主机 IP
-│   └── tests/ws_check.py         WebSocket 协议自检（握手 + 帧完整性）
+│   └── tests/                    ws_check.py 协议自检；ws_stats.py 逐帧耗时统计
 ├── config/
 │   ├── wire-host.xml / wire-pi.xml   Fast DDS 配置（各自有线口白名单）
 │   └── chrony-host.conf / -pi.conf   两机时间同步片段
@@ -91,6 +94,7 @@ vision_project/
 │   ├── 代码导览.md               ★ 每个文件干什么、按什么顺序读、改东西改哪
 │   ├── 设计说明.md               架构、语言选型、每条取舍的实测依据
 │   ├── 验收记录.md               实测数据与复现命令
+│   ├── 性能量化表.md             逐帧耗时拆解、抖动来源与优化排序
 │   ├── 环境配置清单.md           系统 / ROS / 依赖 / 环境变量 / 启动命令
 │   ├── images/                   README 用的架构图与网页截图
 │   └── history/                  早期方案的决策留存
@@ -203,6 +207,7 @@ bash scripts/host/start_detect.sh
 | 日志 | `journalctl --user -u vision-cam -f` | `tail -f /tmp/vision-detect.log` |
 | 环境自检 | `bash scripts/setup/verify_env.sh --pi` | `bash scripts/setup/verify_env.sh` |
 | 链路测速 | — | `ros2 run vision_probe probe_node -p seconds:=15.0` |
+| 姿态融合 | — | `bash scripts/host/start_imu_fusion.sh start / stop / status` |
 
 ### 从开发机一键部署到两台机器
 
@@ -479,10 +484,12 @@ yaw 无绝对参考，会漂——这是六轴的固有限制，不是页面算�
 |---|---|---|
 | 出流帧率 | 19.9 fps | **20.0 fps** |
 | 帧间隔 p95 | 54.5 ms | **52.2 ms** |
-| 链路延迟 p50 | 3.6 ms | **< 1 ms** |
-| 端到端 | 24.6 ms | **18~24 ms** |
+| 链路 RTT p50 | 3.6 ms | **0.16 ms** |
 | 树莓派常驻内存 | ~120 MB | **22.9 MB** |
 | 树莓派启动耗时 | ~1.5 s | **< 0.2 s** |
+
+> 早期版本曾按短时抽样报过「端到端 18~24 ms」。后来口径改成 60 秒逐帧统计（且已并入
+> IMU 订阅与姿态打包），数值以 **28.7 ms** 为准；两套数口径不同，不能直接对比。
 
 复现命令与逐项数据见 [`docs/验收记录.md`](docs/验收记录.md)。
 
@@ -542,6 +549,11 @@ yaw 无绝对参考，会漂——这是六轴的固有限制，不是页面算�
 - **单路视频流**。多摄像头需要改 topic 与端口，当前没有做多实例隔离。
 - **IMU 是六轴，没有绝对航向**。roll / pitch 靠重力长期稳定，yaw 会漂（校零后约 1~5°/分钟），
   要绝对朝向得加磁力计换 9 轴，或做视觉惯性融合。
+- **换更高分辨率/帧率前先算账**：分辨率只影响编解码，不影响推理（YOLO 会先缩放到 `imgsz=640`）。
+  主机是单 worker 串行，按实测系数外推，640×480 的吞吐上限约 39 fps、1280×720 约 34 fps、
+  1920×1080 约 27 fps。另外当前模组枚举在 USB 2.0（480 Mbps），1080p YUYV 需要 124 MB/s，
+  物理上传不过来 —— 升到 1080p 只能走 MJPG 直出。逐档推算与规避手段见
+  [`docs/性能量化表.md`](docs/性能量化表.md)。
 - 前端用 canvas 画原图 + 矢量框，没有做 H.264 硬编解码，带宽换的是零插件与零延迟。
 
 ## License
@@ -553,24 +565,29 @@ yaw 无绝对参考，会漂——这是六轴的固有限制，不是页面算�
 <details>
 <summary><b>English</b></summary>
 
-A real-time vision pipeline for Raspberry Pi 5 + ROS 2 Jazzy + YOLOv8.
+A real-time vision + attitude pipeline for Raspberry Pi 5 + ROS 2 Jazzy + YOLOv8.
 
 A Pi 5 captures 640×480@20fps from a UVC camera over V4L2, compresses each frame to
 JPEG and publishes it as `sensor_msgs/CompressedImage` with `BEST_EFFORT + KEEP_LAST(1)`
-(so the queue can never build up). A host machine subscribes over a direct 1 GbE link,
-runs YOLOv8n inference (~17 ms/frame on CPU) and pushes the original frame plus vector
-bounding boxes to any browser over a small WebSocket protocol
-(`[4B length][JSON header][JPEG]`). End-to-end latency is 18–24 ms at 20 fps.
+(so the queue can never build up). The same Pi reads an MPU6050 over I2C at 100 Hz and
+publishes raw measurements on `/imu/data_raw`. A host machine subscribes over a direct
+1 GbE link, runs YOLOv8n inference (~18 ms/frame on CPU), fuses the gyro/accel into a
+quaternion with `imu_filter_madgwick`, and pushes the original frame plus vector bounding
+boxes **and the current attitude in the same message header** to any browser over a small
+WebSocket protocol (`[4B length][JSON header][JPEG]`). Capture-to-send latency is 28.7 ms
+at 20 fps, while the 3D cube on the page follows the IMU smoothly via quaternion slerp.
 
-Three nodes: `vision_cam` (C++, capture), `vision_detect` (Python, inference + web),
-`vision_probe` (C++, link diagnostics). Inference stays in Python because OpenCV 4.6's
-DNN module cannot load YOLOv8 and ONNX Runtime C++ headers were not obtainable.
+Four nodes: `vision_cam` (C++, capture), `vision_imu` (C++, I2C),
+`vision_detect` (Python, inference + fusion output + web), `vision_probe` (C++, link
+diagnostics). Inference stays in Python because OpenCV 4.6's DNN module cannot load
+YOLOv8 and ONNX Runtime C++ headers were not obtainable.
 
 ```bash
 colcon build --packages-select vision_cam                     # on the Pi
 colcon build --packages-select vision_detect vision_probe     # on the host
 bash scripts/host/fetch_model.sh                              # download yolov8n.pt
 bash scripts/host/start_detect.sh                             # serve on :8000
+bash scripts/host/start_imu_fusion.sh start                   # attitude on /imu/data
 ```
 
 </details>

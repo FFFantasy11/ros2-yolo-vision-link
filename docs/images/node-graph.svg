@@ -1,53 +1,84 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 470" role="img" aria-label="三个节点通过话题总线协作的关系图">
-  <rect width="880" height="470" fill="#ffffff"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 700" role="img" aria-label="四个节点通过话题协作的关系图：视频链路与 IMU 链路并行，最终汇入同一个检测节点">
+  <rect width="980" height="700" fill="#ffffff"/>
   <defs>
     <marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
       <path d="M0,0 L10,5 L0,10 z" fill="#8a949b"/>
     </marker>
   </defs>
 
-  <text x="440" y="18" font-size="10.5" text-anchor="middle" fill="#6b757d">树莓派 5（在房间那头）</text>
+  <text x="260" y="20" font-size="10.5" text-anchor="middle" fill="#6b757d">树莓派 5（在房间那头）</text>
+  <text x="710" y="20" font-size="10.5" text-anchor="middle" fill="#6b757d">同一台树莓派 · 另一条总线（I2C-1）</text>
 
-  <rect x="250" y="26" width="380" height="84" rx="10" fill="#ffffff" stroke="#c9dceb"/>
-  <text x="440" y="52" font-size="13" font-weight="600" text-anchor="middle" fill="#1b1f23">vision_cam　（C++）</text>
-  <text x="440" y="72" font-size="9.5" text-anchor="middle" fill="#39424a">USB 摄像头 → 取帧 → 压 JPEG → 贴到公告板上</text>
-  <text x="440" y="90" font-size="9" text-anchor="middle" fill="#2c7350">开机自启，不需要登录，也不管有没有人在看</text>
+  <!-- 采集节点 -->
+  <rect x="60" y="30" width="400" height="84" rx="10" fill="#ffffff" stroke="#c9dceb"/>
+  <text x="260" y="56" font-size="13" font-weight="600" text-anchor="middle" fill="#1b1f23">vision_cam　（C++）</text>
+  <text x="260" y="76" font-size="9.5" text-anchor="middle" fill="#39424a">USB 摄像头 → V4L2 取帧 → 压 JPEG → 贴到公告板上</text>
+  <text x="260" y="96" font-size="9" text-anchor="middle" fill="#2c7350">开机自启，不需要登录，也不管有没有人在看</text>
 
-  <line x1="440" y1="110" x2="440" y2="140" stroke="#8a949b" stroke-width="1.6" marker-end="url(#a2)"/>
-  <text x="450" y="130" font-size="9" fill="#6b757d">发布</text>
+  <rect x="520" y="30" width="380" height="84" rx="10" fill="#ffffff" stroke="#c9dceb"/>
+  <text x="710" y="56" font-size="13" font-weight="600" text-anchor="middle" fill="#1b1f23">vision_imu　（C++）</text>
+  <text x="710" y="76" font-size="9.5" text-anchor="middle" fill="#39424a">MPU6050 → I2C 读 14 字节 → 原始六轴，不融合</text>
+  <text x="710" y="96" font-size="9" text-anchor="middle" fill="#2c7350">100 Hz；启动时先静止 2 秒校陀螺零偏</text>
 
-  <!-- 话题 -->
-  <rect x="170" y="144" width="540" height="50" rx="10" fill="#e9f1f7" stroke="#c9dceb"/>
-  <text x="440" y="166" font-size="12" text-anchor="middle" fill="#1d5b8a" font-weight="600" font-family="monospace">话题 /image_raw/compressed</text>
-  <text x="440" y="183" font-size="9.5" text-anchor="middle" fill="#39424a">每秒贴 20 次，每次约 40 KB —— 谁想看谁自己来拿</text>
+  <line x1="260" y1="114" x2="260" y2="146" stroke="#8a949b" stroke-width="1.6" marker-end="url(#a2)"/>
+  <text x="270" y="134" font-size="9" fill="#6b757d">发布</text>
+  <line x1="710" y1="114" x2="710" y2="146" stroke="#8a949b" stroke-width="1.6" marker-end="url(#a2)"/>
+  <text x="720" y="134" font-size="9" fill="#6b757d">发布</text>
 
-  <line x1="270" y1="194" x2="270" y2="238" stroke="#8a949b" stroke-width="1.6" marker-end="url(#a2)"/>
-  <line x1="610" y1="194" x2="610" y2="238" stroke="#8a949b" stroke-width="1.6" marker-end="url(#a2)"/>
+  <!-- 两条话题 -->
+  <rect x="60" y="150" width="400" height="52" rx="10" fill="#e9f1f7" stroke="#c9dceb"/>
+  <text x="260" y="172" font-size="12" text-anchor="middle" fill="#1d5b8a" font-weight="600" font-family="monospace">话题 /image_raw/compressed</text>
+  <text x="260" y="190" font-size="9.5" text-anchor="middle" fill="#39424a">每秒 20 次，每次约 38 KB —— 谁想看谁自己来拿</text>
+
+  <rect x="520" y="150" width="380" height="52" rx="10" fill="#e9f1f7" stroke="#c9dceb"/>
+  <text x="710" y="172" font-size="12" text-anchor="middle" fill="#1d5b8a" font-weight="600" font-family="monospace">话题 /imu/data_raw</text>
+  <text x="710" y="190" font-size="9.5" text-anchor="middle" fill="#39424a">每秒 100 次，每次不到 100 字节</text>
 
   <!-- 主机范围 -->
-  <rect x="96" y="216" width="690" height="148" rx="12" fill="none" stroke="#c9c6be" stroke-dasharray="5 5"/>
-  <text x="110" y="234" font-size="9.5" fill="#6b757d">主机（上位机）· Ubuntu 24.04</text>
+  <rect x="40" y="226" width="900" height="338" rx="12" fill="none" stroke="#c9c6be" stroke-dasharray="5 5"/>
+  <text x="54" y="246" font-size="9.5" fill="#6b757d">主机（上位机）· Ubuntu 24.04</text>
 
-  <rect x="110" y="244" width="290" height="104" rx="9" fill="#ffffff" stroke="#c9dceb"/>
-  <text x="126" y="268" font-size="12" font-weight="600" fill="#1b1f23">vision_detect　（Python）</text>
-  <text x="126" y="289" font-size="9.5" fill="#39424a">订阅 · 取帧 → 识别 → 推给网页</text>
-  <text x="126" y="308" font-size="9.5" fill="#39424a">同时扮演「网页服务器」，端口 8000</text>
-  <text x="126" y="328" font-size="9" fill="#2c7350">一台机器只跑这一份，多开的浏览器共用它</text>
+  <!-- 探针：图像话题的旁路订阅者 -->
+  <rect x="60" y="258" width="240" height="76" rx="9" fill="#ffffff" stroke="#c9dceb"/>
+  <text x="76" y="282" font-size="12" font-weight="600" fill="#1b1f23">vision_probe（C++）</text>
+  <text x="76" y="302" font-size="9.5" fill="#39424a">只听不算，专门测速</text>
+  <text x="76" y="320" font-size="9" fill="#6b757d">平时不跑，怀疑链路时才手动起</text>
+  <line x1="150" y1="202" x2="150" y2="254" stroke="#8a949b" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#a2)"/>
+  <text x="162" y="217" font-size="9" fill="#6b757d">也订阅</text>
 
-  <rect x="482" y="244" width="290" height="104" rx="9" fill="#ffffff" stroke="#c9dceb"/>
-  <text x="498" y="268" font-size="12" font-weight="600" fill="#1b1f23">vision_probe　（C++）</text>
-  <text x="498" y="289" font-size="9.5" fill="#39424a">订阅 · 只听不算，专门测速</text>
-  <text x="498" y="308" font-size="9.5" fill="#39424a">统计帧率、带宽、延迟、卡顿</text>
-  <text x="498" y="328" font-size="9" fill="#6b757d">平时不运行，怀疑链路有问题时才手动跑</text>
+  <!-- 融合节点 -->
+  <rect x="520" y="258" width="380" height="76" rx="9" fill="#ffffff" stroke="#c9dceb"/>
+  <text x="536" y="282" font-size="12" font-weight="600" fill="#1b1f23">imu_filter_madgwick（现成包）</text>
+  <text x="536" y="302" font-size="9.5" fill="#39424a">六轴融合，100 Hz → 四元数</text>
+  <text x="536" y="320" font-size="9" fill="#6b757d">输入输出话题名写死在包里，所以 Pi 必须发 data_raw</text>
+  <line x1="710" y1="334" x2="710" y2="352" stroke="#8a949b" stroke-width="1.6" marker-end="url(#a2)"/>
 
-  <line x1="255" y1="348" x2="255" y2="388" stroke="#8a949b" stroke-width="1.6" marker-end="url(#a2)"/>
-  <text x="265" y="372" font-size="9" fill="#6b757d">WebSocket</text>
+  <rect x="520" y="356" width="380" height="48" rx="10" fill="#e9f1f7" stroke="#c9dceb"/>
+  <text x="710" y="376" font-size="12" text-anchor="middle" fill="#1d5b8a" font-weight="600" font-family="monospace">话题 /imu/data</text>
+  <text x="710" y="393" font-size="9.5" text-anchor="middle" fill="#39424a">带 orientation 四元数，100 Hz</text>
 
-  <rect x="110" y="390" width="290" height="56" rx="9" fill="#ffffff" stroke="#e4e2dc"/>
-  <text x="255" y="414" font-size="12" font-weight="600" text-anchor="middle" fill="#1b1f23">浏览器（另一台电脑 / 手机）</text>
-  <text x="255" y="433" font-size="9.5" text-anchor="middle" fill="#6b757d" font-family="monospace">http://&lt;主机IP&gt;:8000</text>
+  <!-- 检测节点：两条流在这里汇合 -->
+  <rect x="200" y="430" width="700" height="112" rx="9" fill="#ffffff" stroke="#c9dceb"/>
+  <text x="216" y="456" font-size="12" font-weight="600" fill="#1b1f23">vision_detect　（Python）</text>
+  <text x="216" y="478" font-size="9.5" fill="#39424a">订阅图像 20 Hz + 姿态 100 Hz → YOLOv8 推理 → 推给网页</text>
+  <text x="216" y="500" font-size="9.5" fill="#39424a">姿态塞进每帧的 header，画面和立方体天然同一时刻</text>
+  <text x="216" y="522" font-size="9" fill="#2c7350">同时扮演网页服务器，端口 8000；一台机器只跑一份</text>
 
-  <text x="482" y="400" font-size="9.5" fill="#6b757d">两个订阅者互不相识，</text>
-  <text x="482" y="416" font-size="9.5" fill="#6b757d">再加第三个也不会影响前两个。</text>
-  <text x="482" y="436" font-size="9.5" fill="#1d5b8a">这就是「话题」的全部意义：一对多，零耦合。</text>
+  <line x1="360" y1="202" x2="360" y2="426" stroke="#8a949b" stroke-width="1.6" marker-end="url(#a2)"/>
+  <text x="370" y="320" font-size="9" fill="#6b757d">订阅</text>
+  <line x1="710" y1="404" x2="710" y2="426" stroke="#8a949b" stroke-width="1.6" marker-end="url(#a2)"/>
+
+  <!-- 左侧留白处的 QoS 说明 -->
+  <text x="60" y="358" font-size="9.5" fill="#39424a">话题 QoS 固定 BEST_EFFORT + KEEP_LAST(1)</text>
+  <text x="60" y="376" font-size="9.5" fill="#6b757d">旧的 usb_cam 用 RELIABLE + KEEP_LAST(100)，</text>
+  <text x="60" y="394" font-size="9.5" fill="#6b757d">20 fps 下堆过 61 MB 队列，延迟 956 ms 且越跑越长</text>
+
+  <line x1="550" y1="542" x2="550" y2="588" stroke="#8a949b" stroke-width="1.6" marker-end="url(#a2)"/>
+  <text x="560" y="570" font-size="9" fill="#6b757d">WebSocket + HTTP</text>
+
+  <rect x="200" y="592" width="700" height="62" rx="9" fill="#ffffff" stroke="#e4e2dc"/>
+  <text x="550" y="616" font-size="12" font-weight="600" text-anchor="middle" fill="#1b1f23">浏览器（另一台电脑 / 手机）</text>
+  <text x="550" y="636" font-size="9.5" text-anchor="middle" fill="#6b757d">画面 + 检测框 + 随姿态转动的 3D 立方体　　　http://&lt;主机IP&gt;:8000</text>
+
+  <text x="60" y="682" font-size="9.5" fill="#1d5b8a">两条话题互不相识：任一条停了，另一条照常工作 —— 这就是「画面坏了」和「IMU 坏了」能分开判断的原因。</text>
 </svg>
