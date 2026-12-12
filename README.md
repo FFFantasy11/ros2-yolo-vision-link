@@ -44,9 +44,8 @@
 
 ![动态演示](docs/images/demo.gif)
 
-*动态演示（截取开头 7 秒，完整录屏 27 秒 / 5 MB，[点此下载](https://raw.githubusercontent.com/FFFantasy11/ros2-yolo-vision-link/main/docs/videos/demo.mp4)）：
-手持的瓶子、旁边的冰箱被实时框出，右侧立方体跟着板子转。
-顶部四项指标一直在跳 —— 渲染 19.9 fps、推理约 17 ms、端到端延迟 21 ms。*
+*动态演示（截取开头 7 秒；完整录屏 27 秒 / 5 MB，[点此下载](https://raw.githubusercontent.com/FFFantasy11/ros2-yolo-vision-link/main/docs/videos/demo.mp4)）：
+检测框实时跟随物体，右侧立方体随板子转动，顶部指标同步刷新。*
 
 视频只有一路 640×480 / 20 fps，看静态图判断不出「到底跟不跟手」，
 所以把延迟和抖动的判断留给这段录屏：画面、框、立方体是同一帧出的，
