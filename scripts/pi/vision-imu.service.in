@@ -34,9 +34,7 @@ StartLimitBurst=3
 Type=simple
 WorkingDirectory=@HOME@/vision_project/ros2_ws
 
-# 强制 DDS 走有线口，与 vision-cam 用同一份 profile，
-# 保证两个节点在同一条传输通道上，避免一个走 WiFi 一个走网线。
-Environment=FASTRTPS_DEFAULT_PROFILES_FILE=@HOME@/vision_project/config/wire.xml
+# 单板模式：同 vision-cam，不绑定有线口，走默认 DDS 传输。
 Environment=ROS_DOMAIN_ID=0
 
 # 为什么不用 ConditionPathExists 判断模块在不在：

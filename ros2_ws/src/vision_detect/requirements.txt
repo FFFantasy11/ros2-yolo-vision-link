@@ -18,3 +18,7 @@ opencv-python==4.10.0.84
 
 fastapi==0.165.0
 uvicorn==0.54.0
+
+# uvicorn 的 /ws 需要 WebSocket 实现，缺了启动日志会提示
+# "No supported WebSocket library detected"（HTTP 能开但拿不到帧）
+websockets==17.4

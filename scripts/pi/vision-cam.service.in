@@ -41,10 +41,10 @@ StartLimitBurst=5
 Type=simple
 WorkingDirectory=@HOME@/vision_project/ros2_ws
 
-# 强制 DDS 走有线口。不设这个，视频流会跑到 WiFi 上，
-# 帧间隔 p99 从 52ms 恶化到 210ms（实测）。
-Environment=FASTRTPS_DEFAULT_PROFILES_FILE=@HOME@/vision_project/config/wire.xml
-# ROS_DOMAIN_ID：同一网络里多套 ROS 靠它隔离，两端必须一致（默认 0）
+# 单板模式：所有节点都在树莓派本机，不需要跨机走有线口。
+# 不设 FASTRTPS_DEFAULT_PROFILES_FILE（wire.xml 的白名单写死 192.168.10.x，
+# 热点/无线环境下会把 UDP 传输整体过滤掉，节点看着活着但收不到任何话题）。
+# ROS_DOMAIN_ID：同一网络里多套 ROS 靠它隔离（默认 0）
 Environment=ROS_DOMAIN_ID=0
 
 # 必须用 bash -c 才能 source 环境脚本；关键是末尾的 exec——

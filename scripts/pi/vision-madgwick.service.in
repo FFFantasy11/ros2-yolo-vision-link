@@ -1,0 +1,49 @@
+# ============================================================================
+# 树莓派单板模式：姿态融合节点（imu_filter_madgwick）的用户级 systemd 单元
+#
+# 这是模板文件（.in 后缀），@HOME@ 由 scripts/pi/install_service.sh 替换。
+#
+# 数据流：
+#   vision-imu (/imu/data_raw) -> 本服务 -> /imu/data -> vision-detect -> 浏览器 3D 立方体
+#
+# 单板模式下融合从主机搬到树莓派，网页 3D 立方体不再依赖主机。
+# ============================================================================
+
+[Unit]
+Description=vision_madgwick - MPU6050 六轴姿态融合（/imu/data_raw -> /imu/data）
+Documentation=file://@HOME@/vision_project/README.md
+
+# 依赖 imu 采集服务：没有原始数据也能启动，但要在 IMU 之后就绪；
+# 用 Wants 而不是 Requires —— IMU 服务失败不应把融合服务一起拖成 failed。
+Wants=vision-imu.service
+After=vision-imu.service
+
+# 限流写在 [Unit] 段才生效（systemd 229 起）
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=@HOME@/vision_project/ros2_ws
+
+# 单板模式：节点都在本机，不绑定有线口白名单，走默认 DDS 传输
+Environment=ROS_DOMAIN_ID=0
+
+# 直接跑 imu_filter_madgwick 安装目录下的可执行文件，省掉 `ros2 run` 再套一层。
+# 参数含义（与主机版 scripts/host/start_imu_fusion.sh 一致）：
+#   use_mag:=false     MPU6050 没有磁力计，默认 true 会一直等磁力计，静默不发布
+#   world_frame:=enu   输出 ENU 系四元数，前端 3D 立方体按这个坐标系渲染
+#   gain:=0.1          Madgwick 的 beta：加速度计修正的权重
+#   constant_dt:=0.01  固定 100Hz 积分步长，避免调度抖动把一次积分打飞
+#   publish_tf:=false  没有 URDF/TF 树，不需要广播 TF
+# 末尾 exec 让节点替换 bash 成为主进程，systemctl stop 才能把它真正停掉。
+ExecStart=/bin/bash -c 'source /opt/ros/jazzy/setup.bash && exec /opt/ros/jazzy/lib/imu_filter_madgwick/imu_filter_madgwick_node --ros-args -p use_mag:=false -p world_frame:=enu -p gain:=0.1 -p constant_dt:=0.01 -p publish_tf:=false'
+
+Restart=always
+RestartSec=3
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

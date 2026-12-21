@@ -1,0 +1,49 @@
+# ============================================================================
+# 树莓派单板模式：YOLOv8 推理 + 网页推流节点（vision_detect）用户级 systemd 单元
+#
+# 这是模板文件（.in 后缀），@HOME@ 由 scripts/pi/install_service.sh 替换。
+#
+# 单板模式下本节点不再跑在主机上：订阅本机 vision-cam 的 /image_raw/compressed
+# 与本机 madgwick 的 /imu/data，把检测框和姿态打包推到浏览器（HTTP + WebSocket :8000）。
+# ============================================================================
+
+[Unit]
+Description=vision_detect - 树莓派单板 YOLOv8 推理 + 网页推流（HTTP/WS :8000）
+Documentation=file://@HOME@/vision_project/README.md
+
+# 上游两个数据源。用 Wants 弱依赖：即使摄像头/IMU 暂时没起来，
+# 检测服务也可以先起来（页面能打开，只是没画面），上游恢复后自动接上。
+Wants=vision-cam.service vision-imu.service
+After=network-online.target vision-cam.service vision-imu.service
+
+# 没有 venv 解释器时启动只会得到一长串 ImportError，直接跳过而不是反复重启。
+# 注意 Condition* 必须写在 [Unit] 段，写进 [Service] 会被 systemd 静默忽略。
+ConditionPathExists=@HOME@/venv/bin/python3
+
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=@HOME@/vision_project/ros2_ws
+
+Environment=ROS_DOMAIN_ID=0
+
+# 必须用 venv 的解释器显式执行 detect_node：
+#   colcon 生成的入口脚本 shebang 写死 /usr/bin/python3，那里没有 torch/ultralytics。
+# 参数文件用默认 detect.yaml（imgsz 640 / threads 8，主机口径），
+# 再用 -p 覆盖成单板实测档：imgsz 320、threads 4。
+#   imgsz 320：Pi 5 CPU 上约 9.9 fps（640 只有 3.5 fps，推理 283ms）
+#   threads 4：Pi 5 四个 A76 核，给多了只会互相抢核
+# 其他参数（模型路径、conf、port 等）继续从 detect.yaml 读，改 yaml 即可。
+# 末尾 exec 让 python 替换 bash 成为主进程。
+ExecStart=/bin/bash -c 'source /opt/ros/jazzy/setup.bash && source @HOME@/vision_project/ros2_ws/install/setup.bash && exec @HOME@/venv/bin/python3 @HOME@/vision_project/ros2_ws/install/vision_detect/lib/vision_detect/detect_node --ros-args --params-file @HOME@/vision_project/ros2_ws/install/vision_detect/share/vision_detect/config/detect.yaml -p threads:=4 -p imgsz:=320'
+
+Restart=always
+RestartSec=3
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
