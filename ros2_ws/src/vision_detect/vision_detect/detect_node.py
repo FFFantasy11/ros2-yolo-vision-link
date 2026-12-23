@@ -45,12 +45,14 @@ IMU 那一路只做"转发 + 换单位"（四元数 -> 欧拉角），姿态解�
     所以推理节点保留 Python，把能拿到的收益（Pi 端采集）放到 C++ 里。
 
 ============================================================================
-【架构：一个进程里跑着三套不同节奏的东西】
+【架构：一个进程里跑着不同节奏的三条线程】
 
-    本进程内三条线（这是理解本文件的关键）：
-      1. rclpy 节点（worker 线程里 spin）：订阅 /image_raw/compressed
-         回调只做一件事 —— 解码后覆盖 self.frame，绝不在回调里推理
-      2. worker 线程：spin 一次 -> 取最新帧 -> 推理 -> 结果写进共享槽 Hub
+    本进程内三条线程（这是理解本文件的关键）：
+      1. worker 线程：spin_once 只驱动图像订阅 /image_raw/compressed（回调只
+         解码并覆盖 self.frame，绝不在回调里推理）-> 取最新帧推理 -> 写 Hub
+      2. imu-rx 线程：独立节点 ImuReceiver + 独立 SingleThreadedExecutor，只收
+         /imu/data（100Hz）。不经过 worker 的 spin_once，所以推理 100ms 期间
+         姿态缓存仍按 100Hz 刷新，不再被图像回调挤到 4~6Hz
       3. uvicorn（主线程 asyncio）：每个 WebSocket 客户端轮询 Hub 的版本号，
          版本变了就把"最新那帧"发出去
 
@@ -100,6 +102,7 @@ import rclpy        # ROS 2 的 Python 客户端库
 import uvicorn      # ASGI 服务器，跑 FastAPI
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse                  # 直接返回 HTML 文件
+from rclpy.executors import SingleThreadedExecutor           # 给 IMU 接收线程单独建执行器
 from rclpy.node import Node                                 # 节点基类
 from rclpy.parameter import Parameter                       # 用来声明"空整数数组"参数
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
@@ -130,19 +133,15 @@ class FrameSource(Node):
             CompressedImage, self.topic, self._on_img, qos
         )
 
-        # ---- IMU 姿态订阅（给网页上的 3D 立方体用） ----
-        # 同一个 qos 对象可以复用：depth=1 对 100Hz 的 IMU 也合适 ——
-        # 姿态是"最新值才有意义"的数据，攒着旧姿态没有价值。
-        # BEST_EFFORT 订阅能兼容 RELIABLE 发布端，反过来不行，所以这里从宽选。
+        # ---- IMU 姿态状态（订阅本身由独立线程的 ImuReceiver 负责） ----
+        # 不把 IMU 订阅挂在本节点的 spin_once 上：worker 做一次推理约 100ms，
+        # 这期间 spin_once 不跑；若和图像共用同一个 spin，100Hz 姿态会被图像
+        # 抢到只剩 4~6Hz。拆成独立节点 + 独立执行器后，本对象下面三个字段
+        # 由 imu-rx 线程写、worker 与 /health 读（元组/整数赋值在 GIL 下安全）。
         self.imu_q = None       # 最新四元数 (x, y, z, w)，None = 还没收到
         self.imu_t = 0.0        # 收到时刻（monotonic 秒），用来算数据有多旧
         self.n_imu = 0          # 累计收到的姿态消息数
-        self.imu_sub = None
         self.t_proc = 0.0       # 上一次成功处理图像的时刻，判断"图像是不是断了"
-        if self.use_imu:
-            self.imu_sub = self.create_subscription(
-                Imu, self.imu_topic, self._on_imu, qos
-            )
 
         # ---- 加载模型 ----
         # torch 的线程数必须在加载模型之前设，否则不生效（模型内部的线程池已经建好了）
@@ -360,6 +359,31 @@ class FrameSource(Node):
 
 
 # ============================================================================
+# ImuReceiver：只在独立线程里 spin 的姿态接收节点
+#
+# 为什么不把 IMU 订阅继续挂在 FrameSource 上：
+#   一个节点只能被一个执行器 spin。worker 的 spin_once(src) 既要执行图像回调，
+#   又要跑 100ms 推理，推理期间姿态回调完全执行不了；100Hz 的 /imu/data 在
+#   depth=1 队列里不断互相覆盖，实测只有 4~6 次/秒真正写进 self.imu_q。
+#   拆成独立节点后，imu-rx 线程只跑 _on_imu（每次不到 1ms），能稳定接收 100Hz，
+#   与图像采集、推理互不抢调度机会。
+# ============================================================================
+class ImuReceiver(Node):
+    """只订阅 IMU 姿态；由 main 中的 imu-rx 线程用独立执行器驱动。"""
+
+    def __init__(self, topic, on_imu):
+        super().__init__('vision_imu_rx')
+        # BEST_EFFORT + depth=1：与 FrameSource 原来给 IMU 的 QoS 一致，兼容
+        # RELIABLE 发布端且只保留最新一条（旧姿态没有价值）。
+        qos = QoSProfile(
+            depth=1,
+            history=HistoryPolicy.KEEP_LAST,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+        )
+        self.sub = self.create_subscription(Imu, topic, on_imu, qos)
+
+
+# ============================================================================
 # Hub：一个只放一份结果的共享槽
 #
 # 为什么需要在中间放这个东西：
@@ -459,7 +483,7 @@ def build_app(src, hub, page):
 
 
 # ============================================================================
-# main：把三条线接起来
+# main：把各条线接起来
 # ============================================================================
 def main(args=None):
     rclpy.init(args=args)      # 初始化 DDS（和 C++ 节点可以共用同一个域）
@@ -472,14 +496,30 @@ def main(args=None):
         rclpy.shutdown()
         return 1
 
-    # ---- 第二条线：worker 线程 ----
+    # ---- 独立的 IMU 接收线程 ----
+    # 用单独的节点与执行器跑姿态订阅，和图像/推理完全解耦。
+    if src.use_imu:
+        imu_node = ImuReceiver(src.imu_topic, src._on_imu)
+
+        def imu_worker():
+            executor = SingleThreadedExecutor()
+            executor.add_node(imu_node)
+            try:
+                executor.spin()
+            except Exception:
+                pass   # 进程退出 / rclpy 关闭时 spin 会抛异常，安静结束即可
+
+        threading.Thread(target=imu_worker, daemon=True, name='imu-rx').start()
+
+    # ---- 第二条线：worker 线程（只接收图像回调 + 推理） ----
     def worker():
         imu_push_t = 0.0   # 上次单独推姿态的时刻
         while rclpy.ok():
             try:
-                # spin_once 处理一次待处理回调（就是 _on_img），最多等 20ms。
+                # spin_once 只处理本节点（图像）的回调，最多等 20ms。
                 # 用 spin_once 而不是 spin，是因为我们还要在同一线程做推理 ——
                 # spin() 会一直阻塞在回调循环里，永远走不到下面的 process()。
+                # IMU 订阅在独立节点上，不会被推理挡住。
                 rclpy.spin_once(src, timeout_sec=0.02)
             except Exception:
                 break   # 常见原因是 rclpy 正在关闭，此时退出线程即可
