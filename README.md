@@ -20,7 +20,8 @@
 > **分支说明：当前是 `pi-single-board`（树莓派单板模式）**
 > 采集、YOLO 推理、Madgwick 融合与网页服务全部跑在树莓派 5 本机，不再需要主机。
 > 下文和 `docs/` 中的主机架构说明与性能数据保留自 `main` 分支，仅作对照，**不代表本分支**；
-> 单板模式的部署步骤、实测数据与已知限制见 [docs/树莓派单板部署.md](docs/树莓派单板部署.md)。
+> 单板模式的部署步骤、实测数据与已知限制见 [docs/树莓派单板部署.md](docs/树莓派单板部署.md)；
+> 逐层原理（USB/UVC、I2C/MPU6050、Madgwick、DDS/QoS、打包协议、线程与前端渲染）见 [docs/底层原理详解.md](docs/底层原理详解.md)。
 
 ![系统全景](docs/images/system-overview.svg)
 
